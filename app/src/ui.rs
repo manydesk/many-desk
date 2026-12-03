@@ -2213,8 +2213,8 @@ impl App {
             let (vw, vh) = match (mode, native) {
                 (ViewMode::Actual, Some(n)) => (n.x as u32, n.y as u32),
                 (ViewMode::Actual, None) => (16384, 16384),
-                // (a zoomed phone: its region's size — what shows, and the margin around it)
-                _ => ((stage.width() * ppp * tab.region_k.0) as u32, (stage.height() * ppp * tab.region_k.1) as u32),
+                // (a zoomed phone: the zoom step's size, more pixels to magnify)
+                _ => ((stage.width() * ppp * tab.view_zoom) as u32, (stage.height() * ppp * tab.view_zoom) as u32),
             };
             self.core.send_view(key, vw, vh);
             self.upload_frame(&ctx, i, key);
@@ -2285,15 +2285,22 @@ impl App {
                     Rect::from_min_size(min.round(), size)
                 }
             };
-            // phones: the pinch zoom over "fit", and the host asked for just what it shows
+            // phones: the pinch zoom over "fit" (the phone's own: the whole screen is here)
             if cfg!(mobile) && mode == ViewMode::Fit {
                 self.test_zoom(key, stage, rect);
             }
             let rect = if cfg!(mobile) && mode == ViewMode::Fit { self.zoomed(key, stage, rect) } else { rect };
-            if cfg!(mobile) && mode == ViewMode::Fit && self.core.tabs[i].roi {
-                let (region, k) = zoom_region(stage, rect);
-                self.core.tabs[i].region_k = k;
-                self.core.want_region(key, region);
+            if crate::unsafe_hook("MANYDESK_TESTZOOM").is_some() {
+                static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+                let mut l = LAST.lock().unwrap();
+                if l.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(500)) {
+                    *l = Some(Instant::now());
+                    eprintln!("[testzoom] drawn at {:.0},{:.0} {:.0}x{:.0} on a stage of {:.0}x{:.0}", rect.min.x, rect.min.y, rect.width(), rect.height(), stage.width(), stage.height());
+                }
+            }
+            if cfg!(mobile) && mode == ViewMode::Fit {
+                let z = self.zoom.get(&key).map_or(1.0, |z| z.0);
+                self.core.zoom_view(key, z);
             }
             let painter = ui.painter().with_clip_rect(stage);
             if let Some(v) = self.core.tabs[i].video.as_mut() {
@@ -3052,31 +3059,52 @@ impl App {
         self.touchpad && !self.remote_is_phone(key)
     }
 
-    /// Test hook (test builds): MANYDESK_TESTZOOM="z,fx,fy|z,fx,fy|…" pinch-zooms by z
-    /// with that point of the remote screen (0..1) in the middle, the next step every 10 s
-    /// (an emulator has no two fingers).
+    /// Test hook (test builds): MANYDESK_TESTZOOM="[~][secs@]z,fx,fy|z,fx,fy|…" pinch-zooms
+    /// by z with that point of the remote screen (0..1) in the middle, the next step every
+    /// `secs` (10 by default); with "~" it glides from one step to the next the whole time,
+    /// as a finger dragging does (an emulator has no two fingers).
     fn test_zoom(&mut self, key: u32, stage: Rect, fit: Rect) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        static DONE: AtomicUsize = AtomicUsize::new(0);
         let Some(spec) = crate::unsafe_hook("MANYDESK_TESTZOOM") else { return };
-        let steps: Vec<Vec<f32>> = spec.split('|').map(|s| s.split(',').filter_map(|v| v.trim().parse().ok()).collect()).collect();
-        let at = (START.get_or_init(Instant::now).elapsed().as_secs() / 10) as usize;
-        self.ctx_repaint_later();
-        if at >= steps.len() || DONE.load(Ordering::Relaxed) > at {
+        let (glide, spec) = match spec.strip_prefix('~') {
+            Some(s) => (true, s.to_string()),
+            None => (false, spec),
+        };
+        let (secs, spec) = match spec.split_once('@') {
+            Some((n, s)) => (n.parse::<f32>().unwrap_or(10.0).max(0.2), s.to_string()),
+            None => (10.0, spec),
+        };
+        let steps: Vec<[f32; 3]> = spec
+            .split('|')
+            .filter_map(|s| match s.split(',').filter_map(|v| v.trim().parse().ok()).collect::<Vec<f32>>()[..] {
+                [z, x, y] => Some([z, x, y]),
+                _ => None,
+            })
+            .collect();
+        let t = START.get_or_init(Instant::now).elapsed().as_secs_f32() / secs;
+        let i = t as usize;
+        if steps.is_empty() || i >= steps.len() {
             return;
         }
-        DONE.store(at + 1, Ordering::Relaxed);
-        if let [z, fx, fy] = steps[at][..] {
-            let size = fit.size() * z;
-            let min = stage.center() - Vec2::new(fx * size.x, fy * size.y);
-            eprintln!("[testzoom] {z}x at {fx},{fy}");
+        crate::bus::wake_after(std::time::Duration::from_millis(if glide { 16 } else { 200 }));
+        let [z, fx, fy] = match steps.get(i + 1) {
+            Some(next) if glide => {
+                let k = t.fract();
+                let a = steps[i];
+                [a[0] + (next[0] - a[0]) * k, a[1] + (next[1] - a[1]) * k, a[2] + (next[2] - a[2]) * k]
+            }
+            _ => steps[i],
+        };
+        let size = fit.size() * z;
+        let min = stage.center() - Vec2::new(fx * size.x, fy * size.y);
+        if self.zoom.get(&key) != Some(&(z, min)) {
             self.zoom.insert(key, (z, min));
         }
-    }
-
-    fn ctx_repaint_later(&self) {
-        crate::bus::wake_after(std::time::Duration::from_millis(500));
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+        let tick = (t * secs * 2.0) as u32;
+        if LOGGED.swap(tick, std::sync::atomic::Ordering::Relaxed) != tick {
+            eprintln!("[testzoom] {:.1}s {z:.2}x at {fx:.2},{fy:.2}", t * secs);
+        }
     }
 
     /// The picture under a pinch zoom: `fit` scaled by the session's zoom, kept on the stage.
@@ -4691,27 +4719,6 @@ fn chat_width(ctx: &egui::Context) -> f32 {
     }
 }
 
-/// A phone's pinch zoom: the part of the remote display (drawn into `rect`) that the
-/// `stage` shows, with a margin for small pans, as roi.rs regions go; and how much larger
-/// than the stage that is. None when it shows nearly all of it.
-fn zoom_region(stage: Rect, rect: Rect) -> (Option<[f64; 4]>, (f32, f32)) {
-    const MARGIN: f32 = 0.15;
-    let vis = stage.intersect(rect);
-    if rect.width() <= 0.0 || rect.height() <= 0.0 || vis.width() <= 0.0 || vis.height() <= 0.0 {
-        return (None, (1.0, 1.0));
-    }
-    let (w, h) = (vis.width() / rect.width(), vis.height() / rect.height());
-    if w > 0.9 && h > 0.9 {
-        return (None, (1.0, 1.0));
-    }
-    let (x, y) = ((vis.left() - rect.left()) / rect.width(), (vis.top() - rect.top()) / rect.height());
-    let (mx, my) = (w * MARGIN, h * MARGIN);
-    let (x0, y0) = ((x - mx).max(0.0), (y - my).max(0.0));
-    let (x1, y1) = ((x + w + mx).min(1.0), (y + h + my).min(1.0));
-    let r = [x0 as f64, y0 as f64, (x1 - x0) as f64, (y1 - y0) as f64];
-    (Some(r), ((x1 - x0) / w, (y1 - y0) / h))
-}
-
 fn fit_rect(stage: Rect, tex: Vec2, ppp: f32) -> Rect {
     let stage_px = stage.size() * ppp;
     let mut scale = (stage_px.x / tex.x).min(stage_px.y / tex.y);
@@ -4936,28 +4943,7 @@ fn reveal(p: &std::path::Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_pick, is_name_query, reformat_id, zoom_region};
-    use egui::{Pos2, Rect, Vec2};
-
-    #[test]
-    fn a_zoomed_phone_asks_for_what_shows() {
-        let stage = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 800.0));
-        // not zoomed (the picture fits inside): the whole display
-        let fit = Rect::from_min_size(Pos2::new(0.0, 270.0), Vec2::new(400.0, 260.0));
-        assert_eq!(zoom_region(stage, fit), (None, (1.0, 1.0)));
-        // 4× around the middle: a quarter across, with 15% of it more on each side
-        let z = Rect::from_center_size(Pos2::new(200.0, 400.0), Vec2::new(1600.0, 1040.0));
-        let (r, k) = zoom_region(stage, z);
-        let r = r.unwrap();
-        assert!((r[2] - 0.25 * 1.3).abs() < 1e-4 && (r[0] - (0.375 - 0.25 * 0.15)).abs() < 1e-4, "{r:?}");
-        assert!((k.0 - 1.3).abs() < 1e-3);
-        // down the height, the margins reach both edges: all of it, 1.3× what shows
-        assert!(r[1] == 0.0 && r[3] == 1.0 && (k.1 - 1.3).abs() < 1e-3, "{r:?} {k:?}");
-        // at the left edge the margin is cut: less than 1.3 across
-        let left = Rect::from_min_size(Pos2::new(0.0, -100.0), Vec2::new(1600.0, 1040.0));
-        let (r, k) = zoom_region(stage, left);
-        assert!(r.unwrap()[0] == 0.0 && (k.0 - 1.15).abs() < 1e-3, "{r:?} {k:?}");
-    }
+    use super::{default_pick, is_name_query, reformat_id};
 
     #[test]
     fn address_queries() {

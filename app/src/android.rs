@@ -27,8 +27,10 @@ pub fn init(app: &AndroidApp) {
     }
     stderr_to_logcat();
     // Tests: `adb shell setprop debug.manydesk.env "MANYDESK_PERF=1;MANYDESK_X=y"` sets
-    // the same environment the desktop test hooks read.
-    if let Some(env) = prop(c"debug.manydesk.env") {
+    // the same environment the desktop test hooks read (and debug.manydesk.env2 more: a
+    // property holds 91 characters).
+    for name in [c"debug.manydesk.env", c"debug.manydesk.env2"] {
+        let Some(env) = prop(name) else { continue };
         for kv in env.split(';') {
             if let Some((k, v)) = kv.split_once('=') {
                 std::env::set_var(k.trim(), v.trim());

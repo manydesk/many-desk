@@ -297,10 +297,9 @@ mod codec {
                 while self.pending.front().is_some_and(|(p, _)| *p < t) {
                     self.pending.pop_front();
                 }
-                if let Some((p, r)) = self.pending.front() {
-                    if *p == t {
-                        pic.region = *r;
-                    }
+                match self.pending.front() {
+                    Some((p, r)) if *p == t => pic.region = *r,
+                    other => eprintln!("[decode] MediaCodec picture at {t} µs: no region for it (next {:?})", other.map(|o| o.0)),
                 }
                 got = Some(pic);
             }

@@ -44,6 +44,7 @@ struct State {
     u_matrix: Option<glow::UniformLocation>,
     u_offset: Option<glow::UniformLocation>,
     u_scale: Option<glow::UniformLocation>,
+    u_uv: Option<glow::UniformLocation>,
 }
 
 impl Drop for State {
@@ -70,8 +71,9 @@ const VERTEX: &str = r#"
 I vec2 a_pos;
 I vec2 a_tc;
 O vec2 v_tc;
+uniform vec4 u_uv;
 void main() {
-    v_tc = a_tc;
+    v_tc = u_uv.xy + a_tc * (u_uv.zw - u_uv.xy);
     gl_Position = vec4(a_pos, 0.0, 1.0);
 }
 "#;
@@ -142,18 +144,32 @@ impl GlVideo {
         old.and_then(|p| Arc::try_unwrap(p).ok())
     }
 
-    /// A paint callback drawing the picture into `rect`.
-    pub fn callback(self: &Arc<Self>, rect: egui::Rect) -> egui::PaintCallback {
-        let me = self.clone();
-        egui::PaintCallback {
-            rect,
-            callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
-                me.paint(painter.gl());
-            })),
+    /// A paint callback drawing the picture into `rect`, of which only the part inside
+    /// `clip` shows. Only that part is drawn: egui fits a callback's viewport into the
+    /// screen, so a rect reaching past it (a phone's pinch zoom, a pan at 1:1) had the
+    /// whole picture squeezed into what showed — the zoom looked undone and pans did
+    /// nothing.
+    pub fn callback(self: &Arc<Self>, rect: egui::Rect, clip: egui::Rect) -> Option<egui::PaintCallback> {
+        let vis = rect.intersect(clip);
+        if !(vis.width() > 0.0 && vis.height() > 0.0 && rect.width() > 0.0 && rect.height() > 0.0) {
+            return None;
         }
+        let uv = [
+            (vis.min.x - rect.min.x) / rect.width(),
+            (vis.min.y - rect.min.y) / rect.height(),
+            (vis.max.x - rect.min.x) / rect.width(),
+            (vis.max.y - rect.min.y) / rect.height(),
+        ];
+        let me = self.clone();
+        Some(egui::PaintCallback {
+            rect: vis,
+            callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
+                me.paint(painter.gl(), uv);
+            })),
+        })
     }
 
-    fn paint(&self, gl: &Arc<glow::Context>) {
+    fn paint(&self, gl: &Arc<glow::Context>, uv: [f32; 4]) {
         let mut inner = self.inner.lock().unwrap();
         if inner.failed {
             return;
@@ -183,7 +199,7 @@ impl GlVideo {
                 state.shown = generation;
                 crate::perf::add("gl-upload", t0.elapsed());
             }
-            state.draw();
+            state.draw(uv);
         }
     }
 }
@@ -262,6 +278,7 @@ impl State {
             u_matrix: gl.get_uniform_location(program, "u_matrix"),
             u_offset: gl.get_uniform_location(program, "u_offset"),
             u_scale: gl.get_uniform_location(program, "u_scale"),
+            u_uv: gl.get_uniform_location(program, "u_uv"),
         };
         if let Some(e) = gl_error(gl) {
             return Err(format!("setup: GL error {e:#x}"));
@@ -317,7 +334,7 @@ impl State {
         self.gl.active_texture(glow::TEXTURE0);
     }
 
-    unsafe fn draw(&self) {
+    unsafe fn draw(&self, uv: [f32; 4]) {
         if self.kind < 0 {
             return;
         }
@@ -328,6 +345,7 @@ impl State {
         gl.uniform_matrix_3_f32_slice(self.u_matrix.as_ref(), false, &matrix);
         gl.uniform_3_f32_slice(self.u_offset.as_ref(), &offset);
         gl.uniform_3_f32_slice(self.u_scale.as_ref(), &scale);
+        gl.uniform_4_f32(self.u_uv.as_ref(), uv[0], uv[1], uv[2], uv[3]);
         for i in 0..3 {
             gl.active_texture(glow::TEXTURE0 + i as u32);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.tex[i]));

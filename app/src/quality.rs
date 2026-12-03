@@ -117,6 +117,11 @@ pub struct Quality {
     moving: bool,
     motion_ticks: u32,
     still_ticks: u32,
+    /// The coded size last applied, and ticks left in which motion is not judged: a new
+    /// size starts with a keyframe, whose bytes read as a picture that moves all over (a
+    /// zoomed phone's new size then shrank still text to a blur on a slow link).
+    size: (u32, u32),
+    size_grace: u32,
 }
 
 const CAP_WAIT: u32 = 3;
@@ -147,6 +152,8 @@ const CAP_FPS: [f64; 6] = [30.0, 20.0, 15.0, 10.0, 7.0, 5.0];
 /// how many ticks (of ~2 s) of motion or stillness switch that.
 const MOTION_FPS: f64 = 20.0;
 const MOTION_TICKS: u32 = 3;
+/// Ticks after a new coded size in which motion is not judged (its keyframe's time).
+const SIZE_GRACE: u32 = 2;
 /// A frame counts as motion only when it carries at least this many bits a pixel: a video
 /// or a scroll changes much of the picture (0.03–0.04 measured), while a spinner or a
 /// blinking caret offers just as many frames that are nearly empty (about 0.001).
@@ -161,7 +168,7 @@ const CALM_MAX: Duration = Duration::from_secs(60);
 
 impl Quality {
     pub fn new() -> Self {
-        Quality { mode: Mode::Auto, level: START, view: None, bad: 0, good: 0, calm_until: None, calm: CALM, last_up: None, cpu_fps: CPU_FPS[0], cpu_scale: 1.0, link: None, link_used: None, cpu_bad: 0, cpu_good: 0, prev: None, applied: None, cap: None, cap_good: 0, carried: Default::default(), cap_wait: CAP_WAIT, since_raise: u32::MAX, cap_steps: 0.0, cap_grow_at: 0.0, cap_bad: 0, cap_idle: 0, choked_at: 0.0, since_cut: u32::MAX, no_frames: 0, restart_grace: 0, moving: false, motion_ticks: 0, still_ticks: 0 }
+        Quality { mode: Mode::Auto, level: START, view: None, bad: 0, good: 0, calm_until: None, calm: CALM, last_up: None, cpu_fps: CPU_FPS[0], cpu_scale: 1.0, link: None, link_used: None, cpu_bad: 0, cpu_good: 0, prev: None, applied: None, cap: None, cap_good: 0, carried: Default::default(), cap_wait: CAP_WAIT, since_raise: u32::MAX, cap_steps: 0.0, cap_grow_at: 0.0, cap_bad: 0, cap_idle: 0, choked_at: 0.0, since_cut: u32::MAX, no_frames: 0, restart_grace: 0, moving: false, motion_ticks: 0, still_ticks: 0, size: (0, 0), size_grace: 0 }
     }
 
     pub fn set_mode(&mut self, m: Mode) {
@@ -242,6 +249,11 @@ impl Quality {
             eprintln!("[quality] level {} → {}x{} (scale {:.2}) {} fps {:.1} Mbit/s", self.level, (sw / scale) as u32, (sh / scale) as u32, scale, fps, bitrate as f64 / 1e6);
         }
         self.applied = Some(p);
+        let size = ((sw / scale) as u32, (sh / scale) as u32);
+        if size != self.size {
+            self.size = size;
+            self.size_grace = SIZE_GRACE;
+        }
         Some(p)
     }
 
@@ -384,6 +396,10 @@ impl Quality {
     /// little. True when that changed.
     fn tick_motion(&mut self, video: &Value, goodput: f64) -> bool {
         let Some(offered) = video["framesOffered"].as_f64() else { return false };
+        if self.size_grace > 0 {
+            self.size_grace -= 1;
+            return false;
+        }
         let fps = self.applied.map(|a| a.1).unwrap_or(CPU_FPS[0]);
         // how much of the picture the frames change, from what reached the viewer (not
         // known, as from an older viewer: the frames are only counted)
@@ -675,14 +691,37 @@ mod tests {
         assert!(q.moving);
         let (scale, fps, _) = q.params((1920, 1080)).unwrap_or(q.applied.unwrap());
         assert!(fps >= MOTION_FPS && scale > 1.0, "moving: {fps} fps, scale {scale}");
-        // the video stops: after three still ticks, the full size again at fewer frames
-        for _ in 0..3 {
+        // the video stops: after three still ticks (counted once the shrunk size's keyframe
+        // is through), the full size again at fewer frames
+        for _ in 0..3 + SIZE_GRACE {
             frames += 1;
             q.tick(&moving(frames, 0.5, "none"), 40.0, 1e4, 3e5);
         }
         assert!(!q.moving);
         let (scale, fps, _) = q.params((1920, 1080)).unwrap_or(q.applied.unwrap());
         assert!(fps < MOTION_FPS && scale == 1.0, "still: {fps} fps, scale {scale}");
+    }
+
+    #[test]
+    fn a_new_size_is_not_motion() {
+        // a still screen; the phone zooms in and asks for more pixels: the keyframe of the
+        // new size comes in the next ticks, a lot of bytes per frame
+        let f = |frames: u64, w: u32, h: u32| json!({ "framesEncoded": frames, "framesOffered": 30.0, "frameWidth": w, "frameHeight": h, "qualityLimitationReason": "none" });
+        let mut q = Quality::new();
+        q.set_view(1920.0, 1080.0);
+        q.params((3024, 1964));
+        let mut frames = 0;
+        for _ in 0..2 {
+            frames += 60;
+            q.tick(&f(frames, 1920, 1246), 40.0, 1e4, 1e5);
+        }
+        q.set_view(3024.0, 1964.0);
+        assert!(q.params((3024, 1964)).is_some());
+        for _ in 0..2 {
+            frames += 60;
+            q.tick(&f(frames, 3024, 1964), 40.0, 1e4, 3e7);
+        }
+        assert!(!q.moving && q.motion_ticks == 0, "a keyframe burst read as motion");
     }
 
     #[test]
