@@ -190,7 +190,7 @@ impl MfDecoder {
             let mut data = std::mem::take(buf);
             data.clear();
             data.extend_from_slice(&all[..need]);
-            Some(crate::video::Picture { width: w, height: h, planes: crate::video::Planes::Nv12 { y_stride: pitch, uv_offset: pitch * ch, uv_stride: pitch }, data, color })
+            Some(crate::video::Picture { width: w, height: h, planes: crate::video::Planes::Nv12 { y_stride: pitch, uv_offset: pitch * ch, uv_stride: pitch }, data, color, region: crate::media::roi::FULL })
         };
         if let Ok(b2) = mb.cast::<IMF2DBuffer>() {
             let mut p = std::ptr::null_mut();

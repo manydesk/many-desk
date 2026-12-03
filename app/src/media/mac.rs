@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use bytes::Bytes;
 use dispatch2::{DispatchQueue, DispatchQueueAttr};
 use objc2::encode::{Encode, Encoding, RefEncode};
 use objc2::rc::Retained;
@@ -56,6 +55,8 @@ extern "C" {
     fn CMSampleBufferGetDataBuffer(sb: *const c_void) -> *mut c_void;
     fn CMSampleBufferGetFormatDescription(sb: *const c_void) -> *const c_void;
     fn CMSampleBufferGetPresentationTimeStamp(sb: *const c_void) -> CMTime;
+    fn CMClockGetHostTimeClock() -> *const c_void;
+    fn CMClockGetTime(clock: *const c_void) -> CMTime;
     fn CMSampleBufferGetSampleAttachmentsArray(sb: *const c_void, create: u8) -> CFTypeRef;
     fn CMBlockBufferGetDataLength(bb: *const c_void) -> usize;
     fn CMBlockBufferCopyDataBytes(bb: *const c_void, off: usize, len: usize, dst: *mut c_void) -> i32;
@@ -170,6 +171,66 @@ struct Out {
     hardware: std::sync::atomic::AtomicBool,
     /// the encoder dropped a refinement frame (its QP cap was out of reach): try again
     refine_dropped: std::sync::atomic::AtomicBool,
+    /// which region (roi.rs) each picture in the encoder shows, by its time: the encoder
+    /// answers later, on its own thread
+    shows: Mutex<std::collections::VecDeque<(f64, Option<[f64; 4]>)>>,
+    gate: Mutex<Gate>,
+}
+
+/// A region change in flight. ScreenCaptureKit applies a new source rectangle some time
+/// after it is asked to: pictures from before the request show the old region, those
+/// from after it was applied the new one, and those in between are dropped (they could
+/// be either, and the viewer would draw them in the wrong place).
+struct Gate {
+    old: Option<[f64; 4]>,
+    new: Option<[f64; 4]>,
+    asked: f64,
+    applied: Option<f64>,
+}
+
+impl Gate {
+    /// The region a picture of time `t` (seconds, host clock) shows; Err: drop it.
+    fn shows(&self, t: f64) -> Result<Option<[f64; 4]>, ()> {
+        if t < self.asked {
+            Ok(self.old)
+        } else if self.applied.is_some_and(|a| t >= a) {
+            Ok(self.new)
+        } else {
+            Err(())
+        }
+    }
+}
+
+fn secs(t: CMTime) -> f64 {
+    if t.timescale == 0 {
+        0.0
+    } else {
+        t.value as f64 / t.timescale as f64
+    }
+}
+
+fn host_now() -> f64 {
+    secs(unsafe { CMClockGetTime(CMClockGetHostTimeClock()) })
+}
+
+impl Out {
+    fn remember(&self, pts: CMTime, shown: Option<[f64; 4]>) {
+        let mut q = self.shows.lock().unwrap();
+        q.push_back((secs(pts), shown));
+        while q.len() > 64 {
+            q.pop_front();
+        }
+    }
+
+    /// The region of the picture of time `pts`, forgetting the ones before it.
+    fn shown(&self, pts: CMTime) -> Option<[f64; 4]> {
+        let t = secs(pts);
+        let mut q = self.shows.lock().unwrap();
+        while q.front().is_some_and(|(at, _)| *at < t - 1e-6) {
+            q.pop_front();
+        }
+        q.front().filter(|(at, _)| (*at - t).abs() <= 1e-6).and_then(|(_, r)| *r)
+    }
 }
 
 struct Encoder {
@@ -181,6 +242,8 @@ struct Encoder {
     /// the screen has been still for a moment (refinement), or for a keyframe request.
     last: *mut c_void,
     last_pts: CMTime,
+    /// the region the last picture shows
+    last_shows: Option<[f64; 4]>,
     last_at: Instant,
     refined: bool,
     retries: u8,
@@ -220,10 +283,11 @@ unsafe impl Send for Encoder {}
 
 impl Encoder {
     fn new() -> Self {
-        Encoder { session: ptr::null_mut(), width: 0, height: 0, params: None, last: ptr::null_mut(), last_pts: cm_time(0, 0), last_at: Instant::now(), refined: true, retries: 0 }
+        Encoder { session: ptr::null_mut(), width: 0, height: 0, params: None, last: ptr::null_mut(), last_pts: cm_time(0, 0), last_shows: None, last_at: Instant::now(), refined: true, retries: 0 }
     }
 
-    fn keep(&mut self, img: *mut c_void, pts: CMTime) {
+    fn keep(&mut self, img: *mut c_void, pts: CMTime, shows: Option<[f64; 4]>) {
+        self.last_shows = shows;
         unsafe {
             CFRetain(img as CFTypeRef);
             if !self.last.is_null() {
@@ -289,6 +353,7 @@ impl Encoder {
         let t = self.last_pts;
         let pts = cm_time(t.value + (self.last_at.elapsed().as_secs_f64() * t.timescale as f64) as i64, t.timescale);
         self.last_pts = pts;
+        out.remember(pts, self.last_shows);
         let st = unsafe { self.encode(self.last, pts, key, !self.refined) };
         if st != 0 {
             eprintln!("[videotoolbox] refine failed: {st}");
@@ -443,7 +508,8 @@ extern "C" fn on_encoded(refcon: *mut c_void, src: *mut c_void, status: i32, fla
             eprintln!("[refine] {} bytes key={key}", data.len());
         }
         let p = out.video.params();
-        let ok = out.sink.push(EncodedFrame { data: Bytes::from(data), key, duration: Duration::from_secs_f64(1.0 / p.fps) });
+        let shown = out.shown(CMSampleBufferGetPresentationTimeStamp(sb));
+        let ok = out.sink.push(EncodedFrame { data: out.video.tagged(data, shown), key, duration: Duration::from_secs_f64(1.0 / p.fps) });
         let (w, h) = *out.size.lock().unwrap();
         let hw = out.hardware.load(std::sync::atomic::Ordering::Relaxed);
         out.video.record(ok, w, h, false, if hw { "VideoToolbox" } else { "VideoToolbox (software)" }, hw);
@@ -506,6 +572,11 @@ impl ScreenOutput {
             }
             crate::perf::tick("sck-frame");
             let pts = CMSampleBufferGetPresentationTimeStamp(sb);
+            // a picture from the middle of a region change: which region is not known
+            let Ok(shows) = iv.out.gate.lock().unwrap().shows(secs(pts)) else {
+                crate::perf::tick("host-region-gap");
+                return;
+            };
             let (w, h) = (CVPixelBufferGetWidth(img), CVPixelBufferGetHeight(img));
             let mut enc = iv.enc.lock().unwrap();
             // The path is backed up: skip, rather than queue a frame that only adds delay.
@@ -513,7 +584,7 @@ impl ScreenOutput {
             if iv.out.sink.congested() {
                 iv.out.video.skipped();
                 if enc.width == w && enc.height == h {
-                    enc.keep(img, pts);
+                    enc.keep(img, pts, shows);
                 }
                 return;
             }
@@ -527,8 +598,9 @@ impl ScreenOutput {
             enc.apply(iv.out.video.params());
             let key = iv.out.video.take_keyframe();
             let t0 = Instant::now();
+            iv.out.remember(pts, shows);
             let st = enc.encode(img, pts, key, false);
-            enc.keep(img, pts);
+            enc.keep(img, pts, shows);
             if st != 0 {
                 eprintln!("[videotoolbox] encode failed: {st}");
             }
@@ -625,10 +697,19 @@ fn pixel_size(display: &SCDisplay) -> (usize, usize) {
     pixel_size_of(id).unwrap_or_else(|| unsafe { (display.width() as usize, display.height() as usize) })
 }
 
-fn configure(cfg: &SCStreamConfiguration, full: (usize, usize), p: Params, cursor: bool) {
-    let w = ((full.0 as f64 / p.scale) as usize).max(16) & !1;
-    let h = ((full.1 as f64 / p.scale) as usize).max(16) & !1;
+/// The stream's settings; `points`: the display's size in points (the source rectangle's
+/// units). Returns the region the pictures will show (None: all, untagged).
+fn configure(cfg: &SCStreamConfiguration, full: (usize, usize), points: (f64, f64), p: Params, cursor: bool, region: Option<[f64; 4]>) -> Option<[f64; 4]> {
+    let r = super::roi::pixels(region.unwrap_or(super::roi::FULL), full.0, full.1);
+    let w = ((r.2 as f64 / p.scale) as usize).max(16) & !1;
+    let h = ((r.3 as f64 / p.scale) as usize).max(16) & !1;
+    let (kx, ky) = (points.0 / full.0.max(1) as f64, points.1 / full.1.max(1) as f64);
+    let src = objc2_core_foundation::CGRect::new(
+        objc2_core_foundation::CGPoint::new(r.0 as f64 * kx, r.1 as f64 * ky),
+        objc2_core_foundation::CGSize::new(r.2 as f64 * kx, r.3 as f64 * ky),
+    );
     unsafe {
+        cfg.setSourceRect(src);
         cfg.setWidth(w);
         cfg.setHeight(h);
         cfg.setPixelFormat(NV12);
@@ -638,6 +719,7 @@ fn configure(cfg: &SCStreamConfiguration, full: (usize, usize), p: Params, curso
         cfg.setShowsCursor(cursor);
         cfg.setQueueDepth(4);
     }
+    region.map(|_| super::roi::of_pixels(r, full.0, full.1))
 }
 
 fn sync_call(f: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<(), String> {
@@ -666,14 +748,25 @@ pub fn run(video: Arc<Video>, sink: Arc<dyn Sink>) -> Result<(), String> {
     let want = video.screen().map(|s| s.id);
     let display = displays.iter().find(|d| Some(unsafe { d.displayID() }) == want).or_else(|| displays.iter().next()).ok_or("no display")?;
     let full = pixel_size(&display);
+    let points = unsafe { (display.width() as f64, display.height() as f64) };
 
-    let out = Arc::new(Out { video: video.clone(), sink: sink.clone(), size: Mutex::new((0, 0)), hardware: Default::default(), refine_dropped: Default::default() });
-    let output = ScreenOutput::new(out);
+    let mut region = video.region();
+    let out = Arc::new(Out {
+        video: video.clone(),
+        sink: sink.clone(),
+        size: Mutex::new((0, 0)),
+        hardware: Default::default(),
+        refine_dropped: Default::default(),
+        shows: Default::default(),
+        gate: Mutex::new(Gate { old: None, new: None, asked: 0.0, applied: Some(0.0) }),
+    });
+    let output = ScreenOutput::new(out.clone());
     let filter = unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::new()) };
     let cfg = unsafe { SCStreamConfiguration::new() };
     let mut applied = video.params();
     let mut cursor = video.cursor_in_picture();
-    configure(&cfg, full, applied, cursor);
+    let shows = configure(&cfg, full, points, applied, cursor, region);
+    *out.gate.lock().unwrap() = Gate { old: shows, new: shows, asked: 0.0, applied: Some(0.0) };
     let stream = unsafe { SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &cfg, None) };
     let queue = DispatchQueue::new("manydesk.capture", DispatchQueueAttr::SERIAL);
     unsafe { stream.addStreamOutput_type_sampleHandlerQueue_error(ProtocolObject::from_ref(&*output), SCStreamOutputType::Screen, Some(&queue)) }
@@ -695,12 +788,23 @@ pub fn run(video: Arc<Video>, sink: Arc<dyn Sink>) -> Result<(), String> {
         let iv = output.ivars();
         iv.enc.lock().unwrap().idle(&iv.out);
         let p = video.params();
-        // Size and frame rate are ScreenCaptureKit's job (GPU scaling); bitrate is applied per frame.
-        if p.scale != applied.scale || p.fps != applied.fps || video.cursor_in_picture() != cursor {
+        // Size, region and frame rate are ScreenCaptureKit's job (GPU scaling); bitrate is
+        // applied per frame.
+        let r = video.region();
+        if p.scale != applied.scale || p.fps != applied.fps || video.cursor_in_picture() != cursor || r != region {
             cursor = video.cursor_in_picture();
-            configure(&cfg, full, p, cursor);
+            let shows = configure(&cfg, full, points, p, cursor, r);
+            let moved = r != region;
+            if moved {
+                let mut g = out.gate.lock().unwrap();
+                *g = Gate { old: g.new, new: shows, asked: host_now(), applied: None };
+            }
             let _ = sync_call(|b| unsafe { stream.updateConfiguration_completionHandler(&cfg, Some(b)) });
+            if moved {
+                out.gate.lock().unwrap().applied = Some(host_now());
+            }
             applied = p;
+            region = r;
         }
     }
     let _ = sync_call(|b| unsafe { stream.stopCaptureWithCompletionHandler(Some(b)) });

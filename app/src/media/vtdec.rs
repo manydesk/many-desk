@@ -133,7 +133,7 @@ extern "C" fn on_frame(refcon: *mut c_void, _src: *mut c_void, status: i32, _fla
             let uv_offset = data.len();
             data.extend_from_slice(std::slice::from_raw_parts(uv, uvs * uvh));
             let color = crate::video::Color { bt709: out.color.bt709, full: fmt == NV12_FULL };
-            out.pic = Some(crate::video::Picture { width: w, height: h, planes: crate::video::Planes::Nv12 { y_stride: ys, uv_offset, uv_stride: uvs }, data, color });
+            out.pic = Some(crate::video::Picture { width: w, height: h, planes: crate::video::Planes::Nv12 { y_stride: ys, uv_offset, uv_stride: uvs }, data, color, region: crate::media::roi::FULL });
         } else {
             out.error = true;
         }

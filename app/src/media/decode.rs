@@ -121,7 +121,7 @@ impl Decoder {
         for r in 0..ch {
             data.extend_from_slice(&v[r * vs..r * vs + cw]);
         }
-        Ok(Some(Picture { width: w, height: h, planes: Planes::I420 { y_stride: w, u_offset, v_offset, c_stride: cw }, data, color: self.color }))
+        Ok(Some(Picture { width: w, height: h, planes: Planes::I420 { y_stride: w, u_offset, v_offset, c_stride: cw }, data, color: self.color, region: crate::media::roi::FULL }))
     }
 }
 
@@ -395,11 +395,11 @@ mod tests {
         let mut data = vec![126, 82, 126, 82]; // Y
         data.extend_from_slice(&[128]); // Cb (one sample for 2x2)
         data.extend_from_slice(&[128]); // Cr
-        let pic = Picture { width: w, height: h, planes: Planes::I420 { y_stride: 2, u_offset: 4, v_offset: 5, c_stride: 1 }, data, color: Color::default() };
+        let pic = Picture { width: w, height: h, planes: Planes::I420 { y_stride: 2, u_offset: 4, v_offset: 5, c_stride: 1 }, data, color: Color::default(), region: crate::media::roi::FULL };
         let rgba = pic.rgba();
         assert_eq!(&rgba[0..4], &[128, 128, 128, 255]);
         // NV12 of pure red (BT.601 limited: Y 81, Cb 90, Cr 240)
-        let pic = Picture { width: 2, height: 2, planes: Planes::Nv12 { y_stride: 2, uv_offset: 4, uv_stride: 2 }, data: vec![81, 81, 81, 81, 90, 240], color: Color::default() };
+        let pic = Picture { width: 2, height: 2, planes: Planes::Nv12 { y_stride: 2, uv_offset: 4, uv_stride: 2 }, data: vec![81, 81, 81, 81, 90, 240], color: Color::default(), region: crate::media::roi::FULL };
         let px = &pic.rgba()[0..4];
         assert!(px[0] >= 250 && px[1] <= 3 && px[2] <= 3, "{px:?}");
     }

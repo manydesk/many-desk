@@ -36,6 +36,13 @@ pub fn wake() {
 /// One pass, now: for a new video picture. (egui answers `request_repaint` with two passes,
 /// so things settle after a change — at 60 pictures a second that drew every one twice.
 /// A request with any delay is answered with one.)
+/// A pass after `d` (a check that waits on time, not on an event).
+pub fn wake_after(d: std::time::Duration) {
+    if let Some(c) = WAKE.get() {
+        c.request_repaint_after(d);
+    }
+}
+
 pub fn wake_once() {
     if let Some(c) = WAKE.get() {
         c.request_repaint_after(std::time::Duration::from_nanos(1));

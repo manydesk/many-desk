@@ -36,6 +36,8 @@ pub struct Picture {
     pub planes: Planes,
     pub data: Vec<u8>,
     pub color: Color,
+    /// the part of the remote display it shows (roi.rs; the whole of it but for a zoomed phone)
+    pub region: [f64; 4],
 }
 
 /// Integer YCbCr → RGB coefficients (×256): luma scale, Cr→R, Cb→G, Cr→G, Cb→B.
@@ -108,10 +110,18 @@ impl Picture {
 pub struct View {
     /// the picture's size in pixels
     pub size: [usize; 2],
+    /// the part of the remote display the picture shows (roi.rs)
+    region: [f64; 4],
     pic: Option<Arc<Picture>>,
     #[cfg(not(target_os = "ios"))]
     gl: Option<Arc<crate::video_gl::GlVideo>>,
     tex: Option<egui::TextureHandle>,
+    /// While a region shows: the last picture of the whole display, drawn under it (a pan
+    /// past the region's margin shows that, not black, until the new region arrives)
+    back: Option<Arc<Picture>>,
+    #[cfg(not(target_os = "ios"))]
+    back_gl: Option<Arc<crate::video_gl::GlVideo>>,
+    back_tex: Option<egui::TextureHandle>,
     name: String,
 }
 
@@ -119,21 +129,40 @@ impl View {
     pub fn new(name: String) -> Self {
         View {
             size: [0, 0],
+            region: crate::media::roi::FULL,
             pic: None,
             #[cfg(not(target_os = "ios"))]
             gl: Some(crate::video_gl::GlVideo::new()),
             tex: None,
+            back: None,
+            #[cfg(not(target_os = "ios"))]
+            back_gl: None,
+            back_tex: None,
             name,
         }
     }
 
-    /// The newest picture (kept for screenshots and thumbnails).
+    /// The newest picture of the whole display (kept for screenshots and thumbnails).
     pub fn picture(&self) -> Option<&Arc<Picture>> {
+        if self.region != crate::media::roi::FULL && self.back.is_some() {
+            return self.back.as_ref();
+        }
         self.pic.as_ref()
     }
 
+    /// The whole remote display at the picture's resolution (larger than the picture when
+    /// it shows only a region).
     pub fn size_vec2(&self) -> egui::Vec2 {
-        egui::Vec2::new(self.size[0] as f32, self.size[1] as f32)
+        egui::Vec2::new((self.size[0] as f64 / self.region[2]) as f32, (self.size[1] as f64 / self.region[3]) as f32)
+    }
+
+    /// Where the picture goes when the whole display is drawn into `rect`.
+    fn placed(&self, rect: egui::Rect) -> egui::Rect {
+        let r = self.region;
+        egui::Rect::from_min_size(
+            rect.min + egui::Vec2::new(r[0] as f32 * rect.width(), r[1] as f32 * rect.height()),
+            egui::Vec2::new(r[2] as f32 * rect.width(), r[3] as f32 * rect.height()),
+        )
     }
 
     fn gpu(&self) -> bool {
@@ -147,7 +176,18 @@ impl View {
     /// Takes a new picture. Returns the buffer of the one it replaced, for the decoder to
     /// fill again.
     pub fn set(&mut self, ctx: &egui::Context, pic: Picture) -> Option<Vec<u8>> {
+        let full = crate::media::roi::FULL;
+        if pic.region == full {
+            self.back = None;
+            self.back_tex = None;
+        } else if self.region == full {
+            // zooming in: what showed all of the display stays under the region
+            if let Some(whole) = self.pic.clone() {
+                self.set_back(ctx, whole);
+            }
+        }
         self.size = [pic.width, pic.height];
+        self.region = pic.region;
         let pic = Arc::new(pic);
         if self.gpu() {
             #[cfg(not(target_os = "ios"))]
@@ -158,6 +198,20 @@ impl View {
             self.texture(ctx, &pic);
         }
         self.pic.replace(pic).and_then(|old| Arc::try_unwrap(old).ok()).map(|p| p.data)
+    }
+
+    fn set_back(&mut self, ctx: &egui::Context, whole: Arc<Picture>) {
+        if self.gpu() {
+            #[cfg(not(target_os = "ios"))]
+            {
+                let gl = self.back_gl.get_or_insert_with(crate::video_gl::GlVideo::new);
+                gl.set(whole.clone());
+            }
+        } else {
+            let img = egui::ColorImage::from_rgba_premultiplied([whole.width, whole.height], &whole.rgba());
+            self.back_tex = Some(ctx.load_texture(format!("{}-back", self.name), img, egui::TextureOptions::LINEAR));
+        }
+        self.back = Some(whole);
     }
 
     fn texture(&mut self, ctx: &egui::Context, pic: &Picture) {
@@ -171,8 +225,20 @@ impl View {
         }
     }
 
-    /// Draws the picture into `rect` (clipped by the painter).
+    /// Draws the whole remote display into `rect` (clipped by the painter): the picture, in
+    /// its region's place.
     pub fn paint(&mut self, painter: &egui::Painter, rect: egui::Rect) {
+        if self.region != crate::media::roi::FULL && self.back.is_some() {
+            if self.gpu() {
+                #[cfg(not(target_os = "ios"))]
+                if let Some(gl) = &self.back_gl {
+                    painter.add(gl.callback(rect));
+                }
+            } else if let Some(t) = &self.back_tex {
+                painter.image(t.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
+            }
+        }
+        let rect = self.placed(rect);
         if self.gpu() {
             #[cfg(not(target_os = "ios"))]
             if let Some(gl) = &self.gl {
@@ -336,8 +402,11 @@ fn run(rx: Receiver<(bool, Vec<u8>)>, sh: Arc<Shared>, ask_key: impl Fn(), camer
         }
         let t0 = Instant::now();
         let buf = sh.spare.lock().unwrap().pop().unwrap_or_default();
+        // the part of the display this frame shows (a zoomed phone's region), else all
+        let region = crate::media::roi::read(&data).unwrap_or(crate::media::roi::FULL);
         match dec.decode(&data, buf) {
-            Ok(Some(pic)) => {
+            Ok(Some(mut pic)) => {
+                pic.region = region;
                 need_key = false;
                 let t1 = Instant::now();
                 *sh.size.lock().unwrap() = (pic.width, pic.height);
