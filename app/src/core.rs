@@ -3149,7 +3149,11 @@ fn fmt_stats(st: &Value, bytes: u64, prev: &mut Option<(u64, Instant)>, fps: f64
     let kbps = prev.map(|(b, t)| (bytes.saturating_sub(b) as f64 * 8.0) / now.duration_since(t).as_secs_f64() / 1000.0).unwrap_or(0.0);
     *prev = Some((bytes, now));
     let mut parts = vec![if st["relay"].as_bool().unwrap_or(false) {
-        t("st.relay")
+        // a relay reached over TCP/TLS (the network lets no UDP out): say so
+        match st["via"].as_str() {
+            Some(v @ ("tcp" | "tls")) => format!("{} · {}", t("st.relay"), v.to_uppercase()),
+            _ => t("st.relay"),
+        }
     } else if st["lan"].as_bool().unwrap_or(false) {
         t("st.lan")
     } else {
