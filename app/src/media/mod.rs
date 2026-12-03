@@ -3,6 +3,7 @@ pub mod camera;
 pub mod capture;
 pub mod decode;
 pub mod encode;
+pub mod roi;
 #[cfg(target_os = "macos")]
 pub mod mac;
 #[cfg(windows)]

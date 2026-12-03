@@ -357,7 +357,7 @@ mod tests {
                 let n = [(y as f32 / 255.0 - off[0]) * sc[0], (u as f32 / 255.0 - off[1]) * sc[1], (v as f32 / 255.0 - off[2]) * sc[2]];
                 // column-major mat3 × vec3
                 let rgb: Vec<u8> = (0..3).map(|r| ((m[r] * n[0] + m[3 + r] * n[1] + m[6 + r] * n[2]).clamp(0.0, 1.0) * 255.0).round() as u8).collect();
-                let pic = Picture { width: 2, height: 2, planes: Planes::Nv12 { y_stride: 2, uv_offset: 4, uv_stride: 2 }, data: vec![y, y, y, y, u, v], color };
+                let pic = Picture { width: 2, height: 2, planes: Planes::Nv12 { y_stride: 2, uv_offset: 4, uv_stride: 2 }, data: vec![y, y, y, y, u, v], color, region: crate::media::roi::FULL };
                 let cpu = pic.rgba();
                 for c in 0..3 {
                     assert!((rgb[c] as i32 - cpu[c] as i32).abs() <= 2, "{color:?} yuv ({y},{u},{v}): shader {rgb:?} cpu {:?}", &cpu[..3]);

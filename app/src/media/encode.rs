@@ -74,6 +74,9 @@ pub struct Video {
     /// the pointer is drawn into the picture (false: the viewer draws it from the control
     /// stream; macOS capture only)
     cursor: AtomicBool,
+    /// the part of the display a zoomed phone shows (roi.rs); None: the whole of it, and
+    /// frames carry no region (the viewer never asked)
+    region: Mutex<Option<[f64; 4]>>,
     stats: Mutex<Stats>,
 }
 
@@ -86,6 +89,7 @@ impl Video {
             stop: AtomicBool::new(false),
             started: AtomicBool::new(false),
             cursor: AtomicBool::new(true),
+            region: Mutex::new(None),
             stats: Default::default(),
         })
     }
@@ -96,6 +100,23 @@ impl Video {
 
     pub fn set_params(&self, scale: f64, fps: f64, bitrate: u32) {
         *self.params.lock().unwrap() = Params { scale: scale.clamp(1.0, 8.0), fps: fps.clamp(1.0, 60.0), bitrate: bitrate.clamp(100_000, 50_000_000) };
+    }
+
+    /// Codes just this part of the display from now on (None: all of it, untagged).
+    pub fn set_region(&self, r: Option<[f64; 4]>) {
+        *self.region.lock().unwrap() = r.map(super::roi::sanitize);
+    }
+
+    pub fn region(&self) -> Option<[f64; 4]> {
+        *self.region.lock().unwrap()
+    }
+
+    /// A coded frame as sent: with the region it shows when the viewer asked for regions.
+    pub(crate) fn tagged(&self, data: Vec<u8>, shown: Option<[f64; 4]>) -> Bytes {
+        match shown {
+            Some(r) if !data.is_empty() => Bytes::from(super::roi::tag(&data, r)),
+            _ => Bytes::from(data),
+        }
     }
 
     pub fn set_cursor_in_picture(&self, on: bool) {
@@ -275,11 +296,13 @@ impl Video {
         // through the encoder again — each pass codes what the earlier ones lost (crisp text).
         let mut last_change = Instant::now();
         let mut refined = REFINE_PASSES;
+        let mut last_region = self.region();
         while !self.stop.load(Ordering::Relaxed) && !sink.closed() {
             if until.is_some_and(|u| Instant::now() > u) {
                 return false;
             }
             let p = *self.params.lock().unwrap();
+            let region = self.region();
             let interval = Duration::from_secs_f64(1.0 / p.fps);
             let t0 = Instant::now();
             if sink.congested() {
@@ -294,7 +317,9 @@ impl Video {
             };
             crate::perf::add("sw-grab", t0.elapsed());
             let tc = Instant::now();
-            let changed = prev.as_slice() != frame.data;
+            // a new region is a new picture too, on a still screen as well
+            let changed = prev.as_slice() != frame.data || region != last_region;
+            last_region = region;
             let refine = !changed && refined < REFINE_PASSES && last_change.elapsed() >= STILL;
             // Nothing new: nothing to send (a keyframe request still gets one).
             if !changed && !force && !refine {
@@ -311,6 +336,10 @@ impl Video {
                 refined += 1;
             }
             crate::perf::add("sw-compare", tc.elapsed());
+            // the region the viewer shows: a window into the frame (same rows, fewer of them)
+            let (rx, ry, rw, rh) = super::roi::pixels(region.unwrap_or(super::roi::FULL), frame.width, frame.height);
+            let shown = region.map(|_| super::roi::of_pixels((rx, ry, rw, rh), frame.width, frame.height));
+            let frame = capture::Frame { data: &frame.data[ry * frame.stride + rx * 4..], width: rw, height: rh, stride: frame.stride, bgra: frame.bgra };
             let dw = ((frame.width as f64 / p.scale) as usize).max(16) & !1;
             let dh = ((frame.height as f64 / p.scale) as usize).max(16) & !1;
             // Bitrate alone changes in place on the hardware encoder.
@@ -402,7 +431,7 @@ impl Video {
                 if data.is_empty() {
                     continue;
                 }
-                let ok = sink.push(EncodedFrame { data: Bytes::from(data), key, duration: interval });
+                let ok = sink.push(EncodedFrame { data: self.tagged(data, shown), key, duration: interval });
                 // "slow" only well past its slot: a little over is fine, and counting it would
                 // shrink the picture further than the frame rate needs
                 self.record(ok, dw, dh, t0.elapsed() > interval.mul_f64(1.5), implementation, hardware);

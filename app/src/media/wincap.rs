@@ -134,6 +134,8 @@ fn texture(dev: &ID3D11Device, w: u32, h: u32, format: windows::Win32::Graphics:
 struct Converter {
     src: (u32, u32),
     dst: (u32, u32),
+    /// the part of the desktop converted (all of it, or a zoomed phone's region)
+    rect: (usize, usize, usize, usize),
     /// our copy of the desktop (the duplication's own texture is only ours until ReleaseFrame)
     copy: ID3D11Texture2D,
     processor: ID3D11VideoProcessor,
@@ -201,8 +203,18 @@ impl Converter {
             g.vctx.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&s));
             g.vctx.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&d));
             g.vctx.VideoProcessorSetOutputTargetRect(&processor, true, Some(&d));
-            Ok(Converter { src, dst, copy, processor, input, out, next: 0, staging })
+            Ok(Converter { src, dst, rect: (0, 0, src.0 as usize, src.1 as usize), copy, processor, input, out, next: 0, staging })
         }
+    }
+
+    /// Converts this part of the desktop from now on (scaled to the same coded size).
+    fn set_rect(&mut self, g: &Gpu, r: (usize, usize, usize, usize)) {
+        if self.rect == r {
+            return;
+        }
+        let s = RECT { left: r.0 as i32, top: r.1 as i32, right: (r.0 + r.2) as i32, bottom: (r.1 + r.3) as i32 };
+        unsafe { g.vctx.VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&s)) };
+        self.rect = r;
     }
 
     /// Converts the current copy into the next NV12 texture of the ring; returns its index.
@@ -299,9 +311,11 @@ pub fn run(video: Arc<Video>, sink: Arc<dyn Sink>) -> Result<(), String> {
     let mut last_change = Instant::now();
     let mut refined = REFINE_PASSES;
     let mut lost_at: Option<Instant> = None;
+    let mut last_region = video.region();
     eprintln!("[wincap] GPU capture of {}x{}", src.0, src.1);
     while !video.stopped() && !sink.closed() {
         let p = video.params();
+        let region = video.region();
         let interval = Duration::from_secs_f64(1.0 / p.fps);
         let t0 = Instant::now();
         if sink.congested() {
@@ -360,6 +374,9 @@ pub fn run(video: Arc<Video>, sink: Arc<dyn Sink>) -> Result<(), String> {
             }
             Err(e) => return Err(format!("AcquireNextFrame: {e}")),
         };
+        // a zoomed phone moved to another part: the same desktop, coded anew from there
+        let changed = changed || (have_picture && region != last_region);
+        last_region = region;
         if changed {
             have_picture = true;
             last_change = Instant::now();
@@ -376,12 +393,16 @@ pub fn run(video: Arc<Video>, sink: Arc<dyn Sink>) -> Result<(), String> {
         if refine {
             refined += 1;
         }
-        // a new size: the converter follows (it keeps the current picture)
-        let dst = coded(src.0, src.1, p.scale);
+        // a new size: the converter follows (it keeps the current picture); a new region
+        // of the same coded size only moves its source rectangle
+        let rect = super::roi::pixels(region.unwrap_or(super::roi::FULL), src.0 as usize, src.1 as usize);
+        let shown = region.map(|_| super::roi::of_pixels(rect, src.0 as usize, src.1 as usize));
+        let dst = coded(rect.2 as u32, rect.3 as u32, p.scale);
         if conv.dst != dst {
             conv = new_converter(&g, src, dst, hardware_ok, Some(&conv))?;
             enc = None;
         }
+        conv.set_rect(&g, rect);
         // a new encoder for a new size or frame rate; the bitrate alone changes in place on
         // the hardware one
         // A new encoder (and with it a keyframe) only for a new size. The hardware encoder
@@ -417,6 +438,7 @@ pub fn run(video: Arc<Video>, sink: Arc<dyn Sink>) -> Result<(), String> {
                         eprintln!("[wincap] no hardware encoder for textures ({e}); OpenH264 on {} threads", threads());
                         hardware_ok = false;
                         conv = new_converter(&g, src, dst, false, Some(&conv))?;
+                        conv.set_rect(&g, rect);
                     }
                 }
             }
@@ -454,6 +476,7 @@ pub fn run(video: Arc<Video>, sink: Arc<dyn Sink>) -> Result<(), String> {
                 hardware_ok = false;
                 enc = None;
                 conv = new_converter(&g, src, dst, false, Some(&conv))?;
+                conv.set_rect(&g, rect);
                 video.request_keyframe();
                 continue;
             }
@@ -463,7 +486,7 @@ pub fn run(video: Arc<Video>, sink: Arc<dyn Sink>) -> Result<(), String> {
             if data.is_empty() {
                 continue;
             }
-            let ok = sink.push(EncodedFrame { data: Bytes::from(data), key, duration: interval });
+            let ok = sink.push(EncodedFrame { data: video.tagged(data, shown), key, duration: interval });
             video.record(ok, dst.0 as usize, dst.1 as usize, t0.elapsed() > interval.mul_f64(1.5), implementation, hardware);
             video.timing(t0.elapsed(), interval);
         }

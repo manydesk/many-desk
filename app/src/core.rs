@@ -40,6 +40,10 @@ const AUTH_FAIL_MAX: usize = 10;
 const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(15 * 60);
 const REQUEST_SECS: u64 = 60;
 const PRESENCE_EVERY: Duration = Duration::from_secs(45);
+/// Phones: the view asked for is at least this many pixels each way.
+const PHONE_MIN_VIEW: u32 = 1920;
+/// A zoomed phone's region goes out once the fingers have held still this long.
+const REGION_SETTLE: Duration = Duration::from_millis(200);
 const PRESENCE_FRESH: Duration = Duration::from_secs(100);
 pub const VIEWER_COLORS: [[u8; 3]; 5] = [[230, 57, 70], [42, 157, 143], [69, 123, 157], [244, 162, 97], [131, 56, 236]];
 
@@ -218,6 +222,14 @@ pub struct Tab {
     pub stats: String,
     stats_prev: Option<(u64, Instant)>,
     pub sent_view: (u32, u32),
+    /// Phones: the host codes the region the zoom shows (roi.rs) — it says it can; the
+    /// region last sent, and one waiting for the fingers to settle
+    pub roi: bool,
+    pub region_sent: Option<[f64; 4]>,
+    pub region_want: Option<([f64; 4], Instant)>,
+    /// how much larger than the screen the region is (its margin around what shows): the
+    /// view size asked for grows with it, so what shows keeps its sharpness
+    pub region_k: (f32, f32),
     incoming: Option<Incoming>,
     /// the remote screen as drawn (None until the first picture)
     pub video: Option<crate::video::View>,
@@ -406,6 +418,8 @@ pub struct Host {
     pub chat: Chat,
     quality: Quality,
     src: (u32, u32),
+    /// the part of the display a zoomed phone shows (roi.rs); None: all of it
+    region: Option<[f64; 4]>,
     last_tick: Instant,
     pub stats: String,
     stats_prev: Option<(u64, Instant)>,
@@ -923,6 +937,10 @@ impl Core {
             stats: String::new(),
             stats_prev: None,
             sent_view: (0, 0),
+            roi: false,
+            region_sent: None,
+            region_want: None,
+            region_k: (1.0, 1.0),
             incoming: None,
             video: None,
             screens: Vec::new(),
@@ -1169,6 +1187,11 @@ impl Core {
         if tab.state != TabState::Live || w == 0 || h == 0 {
             return;
         }
+        // Phones: at least this many pixels each way (never more than the host has — it
+        // does not scale up), so a wide screen on an upright phone keeps 1920 across too. A
+        // phone's own few pixels, magnified by the pinch zoom, made text unreadable; this
+        // much keeps a light zoom sharp before the region for it arrives.
+        let (w, h) = if cfg!(mobile) { (w.max(PHONE_MIN_VIEW), h.max(PHONE_MIN_VIEW)) } else { (w, h) };
         let (pw, ph) = tab.sent_view;
         if pw.abs_diff(w) < 16 && ph.abs_diff(h) < 16 {
             return;
@@ -1179,6 +1202,36 @@ impl Core {
         }
         let sid = tab.sid;
         self.ctl(sid, json!({ "t": "view", "w": w, "h": h }));
+    }
+
+    /// Phones: the part of the remote display the pinch zoom shows (None: not zoomed). Sent
+    /// once the fingers have settled for a moment, to hosts that code regions (roi.rs).
+    pub fn want_region(&mut self, key: u32, r: Option<[f64; 4]>) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.key == key) else { return };
+        if !tab.roi || tab.state != TabState::Live {
+            return;
+        }
+        let r = r.map(crate::media::roi::sanitize).unwrap_or(crate::media::roi::FULL);
+        if tab.region_sent == Some(r) {
+            tab.region_want = None;
+            return;
+        }
+        match tab.region_want {
+            Some((w, at)) if w == r => {
+                if at.elapsed() < REGION_SETTLE {
+                    return;
+                }
+            }
+            _ => {
+                tab.region_want = Some((r, Instant::now()));
+                crate::bus::wake_after(REGION_SETTLE + Duration::from_millis(30));
+                return;
+            }
+        }
+        tab.region_want = None;
+        tab.region_sent = Some(r);
+        let sid = tab.sid;
+        self.ctl(sid, json!({ "t": "region", "x": r[0], "y": r[1], "w": r[2], "h": r[3] }));
     }
 
     /// Viewer: a finished session goes into the connection log (once).
@@ -1716,6 +1769,7 @@ impl Core {
             strokes: Vec::new(),
             no_picture_sent: false,
             secure_sent: false,
+            region: None,
         });
         key
     }
@@ -1808,7 +1862,8 @@ impl Core {
         }
         // Windows: whether the input reaches administrators' windows (Request elevation)
         let elev = if cfg!(windows) { json!(self.input.elevated()) } else { Value::Null };
-        self.ctl(sid, json!({ "t": "perm", "control": p.control, "clipboard": p.clipboard, "p": p, "os": platform(), "elev": elev }));
+        // "roi": it codes the region a zoomed phone shows (roi.rs)
+        self.ctl(sid, json!({ "t": "perm", "control": p.control, "clipboard": p.clipboard, "p": p, "os": platform(), "elev": elev, "roi": true }));
     }
 
     /// Lets a waiting unattended session in: by password (`by_password`) or because
@@ -1894,7 +1949,10 @@ impl Core {
 
     fn apply_quality(&mut self, i: usize) {
         let h = &mut self.hosts[i];
-        if let Some((scale, fps, br)) = h.quality.params(h.src) {
+        // a phone's region is the source: it is coded at the size the phone shows
+        let r = h.region.unwrap_or(crate::media::roi::FULL);
+        let src = (((h.src.0 as f64 * r[2]) as u32).max(16), ((h.src.1 as f64 * r[3]) as u32).max(16));
+        if let Some((scale, fps, br)) = h.quality.params(src) {
             if let Some(s) = self.sessions.lock().unwrap().get(&h.sid.unwrap_or(0)) {
                 s.video_params(scale, fps, br);
             }
@@ -2202,6 +2260,7 @@ impl Core {
                 tab.remote.camera = m["p"]["camera"].as_bool().unwrap_or(false);
                 tab.os = m["os"].as_str().unwrap_or(&tab.os).to_string();
                 tab.elev = m["elev"].as_bool();
+                tab.roi = m["roi"].as_bool().unwrap_or(false);
                 // a file transfer or terminal session: its window is the session
                 match tab.mode {
                     SessMode::Files if !tab.fm.open => {
@@ -2367,6 +2426,19 @@ impl Core {
             Some("rate") => self.hosts[i].rx_rate = m["bps"].as_f64().filter(|b| b.is_finite() && *b >= 0.0).map(|b| (b, Instant::now())),
             Some("view") => {
                 self.hosts[i].quality.set_view(m["w"].as_f64().unwrap_or(0.0), m["h"].as_f64().unwrap_or(0.0));
+                self.apply_quality(i);
+            }
+            // a zoomed phone: just this part of the display, at its size (roi.rs)
+            Some("region") => {
+                let v = |k: &str| m[k].as_f64().unwrap_or(f64::NAN);
+                let r = crate::media::roi::sanitize([v("x"), v("y"), v("w"), v("h")]);
+                self.hosts[i].region = Some(r);
+                if std::env::var_os("MANYDESK_PERF").is_some() {
+                    eprintln!("[region] {:.3},{:.3} {:.3}x{:.3}", r[0], r[1], r[2], r[3]);
+                }
+                if let Some(s) = self.session(self.hosts[i].sid) {
+                    s.video_region(Some(r));
+                }
                 self.apply_quality(i);
             }
             Some("clip") => {

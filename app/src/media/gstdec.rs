@@ -78,7 +78,7 @@ impl GstDecoder {
         for y in 0..h {
             rgba.extend_from_slice(&data[y * stride..y * stride + w * 4]);
         }
-        Ok(Some(crate::video::Picture { width: w, height: h, planes: crate::video::Planes::Rgba, data: rgba, color: Default::default() }))
+        Ok(Some(crate::video::Picture { width: w, height: h, planes: crate::video::Planes::Rgba, data: rgba, color: Default::default(), region: crate::media::roi::FULL }))
     }
 }
 

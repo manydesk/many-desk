@@ -44,7 +44,8 @@ for abi in $ABIS; do
   export "CMAKE_TOOLCHAIN_FILE_$t=$B/toolchain-$abi.cmake"
   export ANDROID_NDK="$NDK"
   rustup target add "$tri" >/dev/null
-  (cd "$APP" && cargo rustc --lib "${PFLAG[@]}" --target "$tri" --crate-type cdylib)
+  # FEATURES=test-hooks for test builds
+  (cd "$APP" && cargo rustc --lib "${PFLAG[@]}" ${FEATURES:+--features "$FEATURES"} --target "$tri" --crate-type cdylib)
   mkdir -p "$B/lib/$abi"
   cp "$APP/target/$tri/$PROFILE/libmanydesk.so" "$B/lib/$abi/"
   # the C++ runtime openh264 links against

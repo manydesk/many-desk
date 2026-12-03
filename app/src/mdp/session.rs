@@ -741,6 +741,7 @@ impl Session {
             let p = old.params();
             video.set_params(p.scale, p.fps, p.bitrate);
             video.set_cursor_in_picture(old.cursor_in_picture());
+            video.set_region(old.region());
             old.stop();
         }
         if let Some(sink) = self.sink.lock().unwrap().clone() {
@@ -903,6 +904,13 @@ impl Session {
     /// Held while sending one file, so concurrent transfers don't interleave their chunks.
     pub async fn file_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.file_turn.lock().await
+    }
+
+    /// Codes just this part of the display (roi.rs); None: all of it.
+    pub fn video_region(&self, r: Option<[f64; 4]>) {
+        if let Some(v) = self.video.lock().unwrap().as_ref() {
+            v.set_region(r);
+        }
     }
 
     pub fn video_params(&self, scale: f64, fps: f64, bitrate: u32) {
