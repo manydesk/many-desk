@@ -42,8 +42,15 @@ const REQUEST_SECS: u64 = 60;
 const PRESENCE_EVERY: Duration = Duration::from_secs(45);
 /// Phones: the view asked for is at least this many pixels each way.
 const PHONE_MIN_VIEW: u32 = 1920;
-/// A zoomed phone's region goes out once the fingers have held still this long.
-const REGION_SETTLE: Duration = Duration::from_millis(200);
+/// Phones: the picture sizes asked for as the pinch zoom grows (times the stage).
+const ZOOM_STEPS: [f32; 5] = [1.0, 1.5, 2.0, 3.0, 4.0];
+/// The smallest zoom step that covers zoom `z` (a little under a step still counts).
+fn zoom_step(z: f32) -> f32 {
+    ZOOM_STEPS.iter().copied().find(|s| *s >= z - 0.05).unwrap_or(ZOOM_STEPS[ZOOM_STEPS.len() - 1])
+}
+
+/// A new zoom step is asked for once the fingers have held still this long.
+const ZOOM_SETTLE: Duration = Duration::from_millis(300);
 const PRESENCE_FRESH: Duration = Duration::from_secs(100);
 pub const VIEWER_COLORS: [[u8; 3]; 5] = [[230, 57, 70], [42, 157, 143], [69, 123, 157], [244, 162, 97], [131, 56, 236]];
 
@@ -222,14 +229,12 @@ pub struct Tab {
     pub stats: String,
     stats_prev: Option<(u64, Instant)>,
     pub sent_view: (u32, u32),
-    /// Phones: the host codes the region the zoom shows (roi.rs) — it says it can; the
-    /// region last sent, and one waiting for the fingers to settle
-    pub roi: bool,
-    pub region_sent: Option<[f64; 4]>,
-    pub region_want: Option<([f64; 4], Instant)>,
-    /// how much larger than the screen the region is (its margin around what shows): the
-    /// view size asked for grows with it, so what shows keeps its sharpness
-    pub region_k: (f32, f32),
+    /// Phones, as AnyDesk: the whole screen always comes, and the pinch zoom and pans are
+    /// the phone's own (instant, never stale). Zoomed in, the picture is asked for this
+    /// many times the stage's size (a step: each new size is a keyframe), once the
+    /// fingers have held still — and one waiting for that.
+    pub view_zoom: f32,
+    pub view_zoom_want: Option<(f32, Instant)>,
     incoming: Option<Incoming>,
     /// the remote screen as drawn (None until the first picture)
     pub video: Option<crate::video::View>,
@@ -937,10 +942,8 @@ impl Core {
             stats: String::new(),
             stats_prev: None,
             sent_view: (0, 0),
-            roi: false,
-            region_sent: None,
-            region_want: None,
-            region_k: (1.0, 1.0),
+            view_zoom: 1.0,
+            view_zoom_want: None,
             incoming: None,
             video: None,
             screens: Vec::new(),
@@ -1192,6 +1195,8 @@ impl Core {
         // phone's own few pixels, magnified by the pinch zoom, made text unreadable; this
         // much keeps a light zoom sharp before the region for it arrives.
         let (w, h) = if cfg!(mobile) { (w.max(PHONE_MIN_VIEW), h.max(PHONE_MIN_VIEW)) } else { (w, h) };
+        // (hosts take up to 16384; the zoom steps stay well inside)
+        let (w, h) = (w.min(8192), h.min(8192));
         let (pw, ph) = tab.sent_view;
         if pw.abs_diff(w) < 16 && ph.abs_diff(h) < 16 {
             return;
@@ -1204,34 +1209,28 @@ impl Core {
         self.ctl(sid, json!({ "t": "view", "w": w, "h": h }));
     }
 
-    /// Phones: the part of the remote display the pinch zoom shows (None: not zoomed). Sent
-    /// once the fingers have settled for a moment, to hosts that code regions (roi.rs).
-    pub fn want_region(&mut self, key: u32, r: Option<[f64; 4]>) {
-        let Some(tab) = self.tabs.iter_mut().find(|t| t.key == key) else { return };
-        if !tab.roi || tab.state != TabState::Live {
-            return;
+    /// Phones: the pinch zoom is `z` now. Once it has held a moment, the picture is asked
+    /// for at the zoom step that covers it (more pixels to magnify; the host never sends
+    /// more than it has). Returns the step in effect.
+    pub fn zoom_view(&mut self, key: u32, z: f32) -> f32 {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.key == key) else { return 1.0 };
+        let step = zoom_step(z);
+        if step == tab.view_zoom {
+            tab.view_zoom_want = None;
+            return step;
         }
-        let r = r.map(crate::media::roi::sanitize).unwrap_or(crate::media::roi::FULL);
-        if tab.region_sent == Some(r) {
-            tab.region_want = None;
-            return;
-        }
-        match tab.region_want {
-            Some((w, at)) if w == r => {
-                if at.elapsed() < REGION_SETTLE {
-                    return;
-                }
+        match tab.view_zoom_want {
+            Some((w, at)) if w == step && at.elapsed() >= ZOOM_SETTLE => {
+                tab.view_zoom = step;
+                tab.view_zoom_want = None;
             }
+            Some((w, _)) if w == step => {}
             _ => {
-                tab.region_want = Some((r, Instant::now()));
-                crate::bus::wake_after(REGION_SETTLE + Duration::from_millis(30));
-                return;
+                tab.view_zoom_want = Some((step, Instant::now()));
+                crate::bus::wake_after(ZOOM_SETTLE + Duration::from_millis(30));
             }
         }
-        tab.region_want = None;
-        tab.region_sent = Some(r);
-        let sid = tab.sid;
-        self.ctl(sid, json!({ "t": "region", "x": r[0], "y": r[1], "w": r[2], "h": r[3] }));
+        tab.view_zoom
     }
 
     /// Viewer: a finished session goes into the connection log (once).
@@ -2260,7 +2259,6 @@ impl Core {
                 tab.remote.camera = m["p"]["camera"].as_bool().unwrap_or(false);
                 tab.os = m["os"].as_str().unwrap_or(&tab.os).to_string();
                 tab.elev = m["elev"].as_bool();
-                tab.roi = m["roi"].as_bool().unwrap_or(false);
                 // a file transfer or terminal session: its window is the session
                 match tab.mode {
                     SessMode::Files if !tab.fm.open => {
@@ -3295,4 +3293,19 @@ fn parse_ip(s: &str) -> Option<std::net::IpAddr> {
         return None;
     }
     s.parse().ok()
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::zoom_step;
+
+    #[test]
+    fn a_pinch_zoom_asks_for_a_step_that_covers_it() {
+        assert_eq!(zoom_step(1.0), 1.0);
+        assert_eq!(zoom_step(1.02), 1.0);
+        assert_eq!(zoom_step(1.3), 1.5);
+        assert_eq!(zoom_step(1.97), 2.0);
+        assert_eq!(zoom_step(2.4), 3.0);
+        assert_eq!(zoom_step(9.0), 4.0);
+    }
 }

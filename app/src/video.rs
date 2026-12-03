@@ -187,6 +187,9 @@ impl View {
             }
         }
         self.size = [pic.width, pic.height];
+        if pic.region != self.region && std::env::var_os("MANYDESK_PERF").is_some() {
+            eprintln!("[view] picture {}x{} region {:?}", pic.width, pic.height, pic.region);
+        }
         self.region = pic.region;
         let pic = Arc::new(pic);
         if self.gpu() {
@@ -232,7 +235,9 @@ impl View {
             if self.gpu() {
                 #[cfg(not(target_os = "ios"))]
                 if let Some(gl) = &self.back_gl {
-                    painter.add(gl.callback(rect));
+                    if let Some(cb) = gl.callback(rect, painter.clip_rect()) {
+                        painter.add(cb);
+                    }
                 }
             } else if let Some(t) = &self.back_tex {
                 painter.image(t.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
@@ -242,7 +247,9 @@ impl View {
         if self.gpu() {
             #[cfg(not(target_os = "ios"))]
             if let Some(gl) = &self.gl {
-                painter.add(gl.callback(rect));
+                if let Some(cb) = gl.callback(rect, painter.clip_rect()) {
+                    painter.add(cb);
+                }
             }
             return;
         }
