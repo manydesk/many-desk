@@ -76,7 +76,12 @@ void main() {
 }
 "#;
 
+// (GLSL ES wants the float precision before the first float declaration, `out_color`
+// included: after it, Android's GL refused the shader and drew through the CPU.)
 const FRAGMENT: &str = r#"
+#ifdef GL_ES
+precision mediump float;
+#endif
 #ifdef NEW_SHADER_INTERFACE
 #define I in
 #define TEX texture
@@ -85,9 +90,6 @@ out vec4 out_color;
 #define I varying
 #define TEX texture2D
 #define out_color gl_FragColor
-#endif
-#ifdef GL_ES
-precision mediump float;
 #endif
 I vec2 v_tc;
 uniform sampler2D u_y;

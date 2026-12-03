@@ -14,6 +14,8 @@ pub mod wincap;
 mod vtdec;
 #[cfg(windows)]
 mod windec;
+#[cfg(any(target_os = "android", test))]
+mod mcdec;
 #[cfg(target_os = "linux")]
 mod gstdec;
 
