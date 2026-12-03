@@ -78,3 +78,22 @@ pub fn plain(key: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    /// A key written twice in one language: JSON keeps the last, so the first string is
+    /// shown nowhere and its place gets the other one's text (it happened to "tt.forget").
+    #[test]
+    fn no_key_twice() {
+        let mut lang = "";
+        let mut seen = std::collections::HashSet::new();
+        for line in include_str!("../assets/i18n.json").lines() {
+            if let Some(l) = line.strip_prefix("  \"").and_then(|l| l.strip_suffix("\": {")) {
+                lang = l;
+                seen.clear();
+            } else if let Some(k) = line.strip_prefix("   \"").and_then(|l| l.split('"').next()) {
+                assert!(seen.insert(k.to_string()), "{lang}: \"{k}\" twice");
+            }
+        }
+    }
+}

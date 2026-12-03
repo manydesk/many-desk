@@ -39,6 +39,7 @@ impl App {
     fn actions_menu_items(&mut self, ui: &mut Ui, key: u32) {
         let Some(tab) = self.core.tabs.iter().find(|t| t.key == key) else { return };
         let (os, perms, privacy, lock_end, kbd_text, live) = (tab.os.clone(), tab.remote, tab.privacy, tab.lock_on_end, tab.kbd_text, tab.state == TabState::Live);
+        let (elev, elev_wait) = (tab.elev, tab.elev_wait);
         let board_on = self.boards.get(&key).is_some_and(|b| b.on);
         let has_strokes = self.boards.get(&key).is_some_and(|b| !b.strokes.is_empty());
         let (mac, win) = (os == "darwin", os == "win32");
@@ -103,6 +104,25 @@ impl App {
         let mut l = lock_end;
         if ui.add_enabled(live && perms.control, egui::Checkbox::new(&mut l, t("act.lockEnd"))).changed() {
             self.core.set_lock_on_end(key, l);
+        }
+        // a Windows host whose input does not reach administrators' windows (as AnyDesk)
+        match elev {
+            Some(true) => {
+                ui.label(text(format!("✓ {}", t("elev.on")), 13.0, W::Regular, th::OK));
+            }
+            Some(false) if elev_wait => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0).color(th::MUTED));
+                    ui.label(text(t("elev.waiting"), 13.0, W::Regular, th::MUTED));
+                });
+            }
+            Some(false) => {
+                if ui.add_enabled(live && perms.control, egui::Button::new(t("elev.request"))).on_hover_text(t("elev.hint")).on_disabled_hover_text(t("act.needPerm")).clicked() {
+                    self.core.request_elevation(key);
+                    ui.close();
+                }
+            }
+            None => {}
         }
         ui.separator();
         // the remote display's resolution (asked for when the menu opens)

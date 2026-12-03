@@ -246,6 +246,12 @@ pub struct Tab {
     pub kbd_text: bool,
     /// why no picture arrives (from the host), shown on the connecting card
     pub no_picture: Option<String>,
+    /// a Windows host: whether its input reaches windows run as administrator (None: not
+    /// a Windows host, or an older one), and a Request elevation waiting for the answer
+    pub elev: Option<bool>,
+    pub elev_wait: bool,
+    /// the host shows its secure desktop (UAC prompt, lock screen): the picture stops
+    pub secure: bool,
     /// the host's pointer when it is sent apart from the picture: where (0..1 on the
     /// display; None while it is elsewhere) and its look (`shape_gen` counts changes)
     pub pointer: Option<(f32, f32)>,
@@ -422,6 +428,8 @@ pub struct Host {
     pub strokes: Vec<DrawStroke>,
     /// "no picture" was reported for this session (capture never produced a frame)
     no_picture_sent: bool,
+    /// what this viewer was last told about the secure desktop
+    secure_sent: bool,
 }
 
 /// A viewer's pointer on the host's screen, in monitor points.
@@ -461,7 +469,9 @@ pub struct Core {
     pub perms: Perms,
     perms_checked: Instant,
     pub toasts: Vec<Toast>,
-    pub input: Input,
+    pub input: std::sync::Arc<Input>,
+    /// a Request elevation is waiting for the person here to answer UAC
+    elevating: bool,
     pub screens: Vec<Screen>,
     pub screen: Option<u32>,
     clip_last: String,
@@ -534,7 +544,8 @@ impl Core {
             perms: perms::status(),
             perms_checked: Instant::now(),
             toasts: Vec::new(),
-            input: Input::new(),
+            input: std::sync::Arc::new(Input::new()),
+            elevating: false,
             screens: Vec::new(),
             screen: None,
             clip_last: String::new(),
@@ -792,6 +803,7 @@ impl Core {
             }
             "fm:progress" | "fm:done" => self.on_fm_upload(name, &v),
             "privacy:check" => self.privacy_check(),
+            "elev:done" => self.elevation_done(&v),
             "clip:files" | "clip:image" => self.on_local_clip(name, &v),
             "lan:peer" => self.on_lan_peer(&v),
             "clip:paste" => self.clip_paste_now(v["sid"].as_u64().unwrap_or(0) as u32),
@@ -929,6 +941,9 @@ impl Core {
             reconnect: None,
             kbd_text: false,
             no_picture: None,
+            elev: None,
+            elev_wait: false,
+            secure: false,
             pointer: None,
             pointer_shape: None,
             pointer_gen: 0,
@@ -1700,6 +1715,7 @@ impl Core {
             lock_on_end: false,
             strokes: Vec::new(),
             no_picture_sent: false,
+            secure_sent: false,
         });
         key
     }
@@ -1790,7 +1806,9 @@ impl Core {
         if !p.camera {
             self.hosts[i].cams.remote_off();
         }
-        self.ctl(sid, json!({ "t": "perm", "control": p.control, "clipboard": p.clipboard, "p": p, "os": platform() }));
+        // Windows: whether the input reaches administrators' windows (Request elevation)
+        let elev = if cfg!(windows) { json!(self.input.elevated()) } else { Value::Null };
+        self.ctl(sid, json!({ "t": "perm", "control": p.control, "clipboard": p.clipboard, "p": p, "os": platform(), "elev": elev }));
     }
 
     /// Lets a waiting unattended session in: by password (`by_password`) or because
@@ -2183,6 +2201,7 @@ impl Core {
                 // an older host knows no camera permission (the default would allow it)
                 tab.remote.camera = m["p"]["camera"].as_bool().unwrap_or(false);
                 tab.os = m["os"].as_str().unwrap_or(&tab.os).to_string();
+                tab.elev = m["elev"].as_bool();
                 // a file transfer or terminal session: its window is the session
                 match tab.mode {
                     SessMode::Files if !tab.fm.open => {
@@ -2370,7 +2389,7 @@ impl Core {
             Some("setmode") => self.host_setmode(i, &m),
             Some("vdisplay") => self.host_vdisplay(i, &m),
             Some("term") => self.host_term(i, &m),
-            Some(t @ ("restart" | "privacy" | "special" | "lockend" | "draw" | "drawclear" | "switch")) => {
+            Some(t @ ("restart" | "privacy" | "special" | "lockend" | "draw" | "drawclear" | "switch" | "elevate")) => {
                 self.host_action(i, t, &m);
             }
             Some(kind) if self.hosts[i].perms.control => {
@@ -3024,6 +3043,17 @@ impl Core {
                 let imp = v["encoderImplementation"].as_str().unwrap_or("");
                 let sent = st["sent"].as_u64().unwrap_or(0);
                 h.stats = fmt_stats(&st, sent, &mut h.stats_prev, v["framesPerSecond"].as_f64().unwrap_or(0.0), size, imp);
+                // Windows: the UAC prompt or lock screen is up (it is out of our reach)
+                #[cfg(windows)]
+                if h.req.mode == SessMode::Desktop && !crate::signin() {
+                    let secure = crate::platform::elevate::secure_desktop();
+                    if secure != h.secure_sent {
+                        h.secure_sent = secure;
+                        let sid = h.sid;
+                        self.ctl(sid, json!({ "t": "secure", "on": secure }));
+                    }
+                }
+                let h = &mut self.hosts[i];
                 // Live for a while and not one frame captured: the screen can't be read
                 // here (macOS: Screen Recording permission). Say so on both ends.
                 let frames = v["framesEncoded"].as_u64().unwrap_or(0);

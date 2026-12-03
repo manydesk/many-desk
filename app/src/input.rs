@@ -36,11 +36,43 @@ pub fn overlay_rect(s: &Screen) -> (f32, f32, f32, f32) {
     (x as f32, y as f32, (a.w / a.scale) as f32, (a.h / a.scale) as f32)
 }
 
+/// The running helper: a child of ours, or (Windows) the elevated one on a pipe.
+enum Proc {
+    Child(Child),
+    #[cfg(windows)]
+    Elevated(crate::platform::elevate::Pipe),
+}
+
+/// Windows: the helper ships inside the exe (one-file portable app).
+#[cfg(windows)]
+pub(crate) static HELPER: &[u8] = include_bytes!("../../build/bin-win/manydesk-input.exe");
+
+/// Windows: where the shipped helper is written to run (this user's own folder:
+/// LOCALAPPDATA, else ManyDesk's settings folder — never the temp dir, which the SYSTEM
+/// copy at the sign-in screen would share with other users). What is there runs only if
+/// it is exactly the shipped helper.
+#[cfg(windows)]
+pub(crate) fn helper_file() -> Option<std::path::PathBuf> {
+    let dir = match std::env::var_os("LOCALAPPDATA") {
+        Some(d) => std::path::PathBuf::from(d).join("ManyDesk"),
+        None => crate::store::private_dir("bin"),
+    };
+    let path = dir.join("manydesk-input.exe");
+    if std::fs::read(&path).ok().as_deref() != Some(HELPER) {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::write(&path, HELPER);
+    }
+    (std::fs::read(&path).ok().as_deref() == Some(HELPER)).then_some(path)
+}
+
 pub struct Input {
     /// The helper, and the queue its writer thread feeds into its stdin: a helper that
     /// stops reading (stuck in SendInput on a secure desktop, say) must not stop the UI
     /// thread with it — a full queue drops input instead.
-    child: Mutex<Option<(Child, SyncSender<String>)>>,
+    child: Mutex<Option<(Proc, SyncSender<String>)>>,
+    /// the helper runs elevated (Windows: it reaches windows run as administrator)
+    elevated: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// what the helper last said about privacy-mode blocking (it answers each "block")
     blocked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "linux")]
@@ -51,6 +83,7 @@ impl Input {
     pub fn new() -> Self {
         Self {
             child: Mutex::new(None),
+            elevated: Default::default(),
             blocked: Default::default(),
             #[cfg(target_os = "linux")]
             x11: Mutex::new(None),
@@ -58,26 +91,9 @@ impl Input {
     }
 
     fn helper_path() -> Option<std::path::PathBuf> {
-        // Windows: the helper ships inside the exe (one-file portable app).
         #[cfg(windows)]
-        {
-            static HELPER: &[u8] = include_bytes!("../../build/bin-win/manydesk-input.exe");
-            // This user's own folder (LOCALAPPDATA, else ManyDesk's settings folder): never
-            // the temp dir, which the SYSTEM copy at the sign-in screen would share with
-            // other users. What is there runs only if it is exactly the shipped helper.
-            let dir = match std::env::var_os("LOCALAPPDATA") {
-                Some(d) => std::path::PathBuf::from(d).join("ManyDesk"),
-                None => crate::store::private_dir("bin"),
-            };
-            let path = dir.join("manydesk-input.exe");
-            if std::fs::read(&path).ok().as_deref() != Some(HELPER) {
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = std::fs::remove_file(&path);
-                let _ = std::fs::write(&path, HELPER);
-            }
-            if std::fs::read(&path).ok().as_deref() == Some(HELPER) {
-                return Some(path);
-            }
+        if let Some(p) = helper_file() {
+            return Some(p);
         }
         let name = if cfg!(windows) { "manydesk-input.exe" } else { "manydesk-input" };
         let exe = std::env::current_exe().ok()?;
@@ -117,32 +133,9 @@ impl Input {
             }
             match cmd.spawn() {
                 Ok(mut c) => {
-                    if let Some(out) = c.stdout.take() {
-                        let blocked = self.blocked.clone();
-                        std::thread::spawn(move || {
-                            use std::io::BufRead;
-                            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-                                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-                                if v["t"] == "block" {
-                                    blocked.store(v["on"].as_bool().unwrap_or(false), std::sync::atomic::Ordering::Relaxed);
-                                }
-                            }
-                        });
-                    }
-                    if let Some(mut stdin) = c.stdin.take() {
-                        let (tx, rx) = sync_channel::<String>(512);
-                        std::thread::Builder::new()
-                            .name("input-writer".into())
-                            .spawn(move || {
-                                // ends when the queue is dropped, and the helper with its stdin
-                                for line in rx {
-                                    if writeln!(stdin, "{line}").is_err() {
-                                        break;
-                                    }
-                                }
-                            })
-                            .ok();
-                        *child = Some((c, tx));
+                    if let (Some(out), Some(stdin)) = (c.stdout.take(), c.stdin.take()) {
+                        let tx = self.attach(out, stdin);
+                        *child = Some((Proc::Child(c), tx));
                     }
                 }
                 Err(e) => eprintln!("[input] helper failed to start: {e}"),
@@ -150,11 +143,79 @@ impl Input {
         }
     }
 
+    /// Reads the helper's answers and feeds its input from a queue; returns the queue.
+    fn attach(&self, out: impl std::io::Read + Send + 'static, mut stdin: impl Write + Send + 'static) -> SyncSender<String> {
+        let blocked = self.blocked.clone();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                if v["t"] == "block" {
+                    blocked.store(v["on"].as_bool().unwrap_or(false), std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+        let (tx, rx) = sync_channel::<String>(512);
+        std::thread::Builder::new()
+            .name("input-writer".into())
+            .spawn(move || {
+                // ends when the queue is dropped, and the helper with its stdin
+                for line in rx {
+                    if writeln!(stdin, "{line}").and_then(|()| stdin.flush()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        tx
+    }
+
+    /// Whether the helper runs elevated (reaches windows run as administrator).
+    pub fn elevated(&self) -> bool {
+        // (ManyDesk itself run as administrator: so is any helper it starts)
+        #[cfg(windows)]
+        if crate::platform::elevate::elevated() {
+            return true;
+        }
+        self.elevated.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Windows: asks the person here (UAC) to let the helper run elevated, and switches
+    /// to it. Blocks until they answered.
+    #[cfg(windows)]
+    pub fn elevate(&self) -> Result<(), String> {
+        if self.elevated() {
+            return Ok(());
+        }
+        let pipe = crate::platform::elevate::start_helper()?;
+        let out = pipe.from.try_clone().map_err(|e| e.to_string())?;
+        let stdin = pipe.to.try_clone().map_err(|e| e.to_string())?;
+        // the ordinary helper lets go of anything held, then the elevated one takes over
+        self.stop();
+        let tx = self.attach(out, stdin);
+        *self.child.lock().unwrap() = Some((Proc::Elevated(pipe), tx));
+        self.elevated.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     pub fn stop(&self) {
         self.send(&json!({ "t": "release" }));
         self.blocked.store(false, std::sync::atomic::Ordering::Relaxed);
-        if let Some((mut c, tx)) = self.child.lock().unwrap().take() {
-            drop(tx);
+        let Some((proc, tx)) = self.child.lock().unwrap().take() else { return };
+        // (an elevated helper lasts for the session it was approved for)
+        self.elevated.store(false, std::sync::atomic::Ordering::Relaxed);
+        drop(tx);
+        #[cfg(windows)]
+        if let Proc::Elevated(pipe) = proc {
+            // after the writer had a moment to pass on the release: end of its input
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                pipe.disconnect();
+            });
+            return;
+        }
+        #[allow(irrefutable_let_patterns)]
+        if let Proc::Child(mut c) = proc {
             // the helper quits when its stdin closes; one that hangs is killed
             std::thread::spawn(move || {
                 for _ in 0..30 {

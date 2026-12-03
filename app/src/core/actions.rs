@@ -8,7 +8,11 @@
 //                  {"t":"lockend","on"}                 lock this computer when the session ends
 //                  {"t":"draw","s":id,"c":[r,g,b],"p":[[x,y],..]} / {"t":"drawclear"}
 //                  {"t":"switch","token"}               "connect to me and take over my computer"
+//                  {"t":"elevate"}                      Windows: input into administrators'
+//                                                       windows, once UAC here is approved
 //   host → viewer  {"t":"restarting"} / {"t":"privacy","on","e"} / {"t":"notice","e"}
+//                  {"t":"elev","on","e"}                the input is elevated (or why not)
+//                  {"t":"secure","on"}                  Windows shows its secure desktop
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -92,6 +96,13 @@ impl Core {
                     let e = if e == "unsupported" { t("act.unsupported") } else { e };
                     self.ctl(sid, json!({ "t": "notice", "e": e }));
                 }
+            }
+            "elevate" => {
+                if !perms.control {
+                    deny(self);
+                    return true;
+                }
+                self.request_elevation_here(i);
             }
             "lockend" => {
                 if perms.control {
@@ -179,6 +190,57 @@ impl Core {
         }
     }
 
+    /// A viewer asked for elevation: Windows asks the person here (UAC), off this thread.
+    fn request_elevation_here(&mut self, i: usize) {
+        let sid = self.hosts[i].sid;
+        if !cfg!(windows) {
+            self.ctl(sid, json!({ "t": "elev", "on": false, "e": t("act.unsupported") }));
+            return;
+        }
+        if self.input.elevated() {
+            self.ctl(sid, json!({ "t": "elev", "on": true }));
+            return;
+        }
+        if self.elevating {
+            return; // the prompt is up already; its answer goes to every viewer
+        }
+        self.elevating = true;
+        let who = self.hosts[i].req.name.clone();
+        self.toast(tf("elev.asked", &[("who", &who)]), false);
+        #[cfg(windows)]
+        {
+            let input = self.input.clone();
+            std::thread::spawn(move || {
+                let r = input.elevate();
+                if let Err(e) = &r {
+                    eprintln!("[elevate] {e}");
+                }
+                bus::emit("elev:done", json!({ "ok": r.is_ok(), "declined": r.as_ref().err().is_some_and(|e| e == "declined") }));
+            });
+        }
+    }
+
+    /// The UAC prompt was answered (or the elevated helper failed): tell every viewer.
+    pub(super) fn elevation_done(&mut self, v: &Value) {
+        self.elevating = false;
+        let on = self.input.elevated();
+        let e = if on {
+            String::new()
+        } else if v["declined"].as_bool().unwrap_or(false) {
+            t("elev.declined")
+        } else {
+            t("elev.failed")
+        };
+        let sids: Vec<_> = self.hosts.iter().filter(|h| h.state == HostState::Live).map(|h| h.sid).collect();
+        for sid in sids {
+            self.ctl(sid, json!({ "t": "elev", "on": on, "e": e }));
+        }
+        // privacy mode asked for before: BlockInput works now
+        if on && self.privacy_on {
+            self.input.block(true);
+        }
+    }
+
     /// Host session over: lock if the viewer asked for it.
     pub(super) fn on_host_closed(&mut self, h: &Host) {
         if h.lock_on_end && h.live_since.is_some() {
@@ -234,6 +296,18 @@ impl Core {
                 let e = m["e"].as_str().unwrap_or("").to_string();
                 self.toast(format!("{label}: {e}"), true);
             }
+            Some("elev") => {
+                let on = m["on"].as_bool().unwrap_or(false);
+                let was = self.tabs[i].elev_wait;
+                self.tabs[i].elev = Some(on);
+                self.tabs[i].elev_wait = false;
+                match m["e"].as_str().filter(|e| !e.is_empty()) {
+                    Some(e) => self.toast(format!("{label}: {e}"), true),
+                    None if on && was => self.toast(format!("{label}: {}", t("elev.on")), false),
+                    None => {}
+                }
+            }
+            Some("secure") => self.tabs[i].secure = m["on"].as_bool().unwrap_or(false),
             _ => return false,
         }
         true
@@ -243,6 +317,14 @@ impl Core {
         if let Some(sid) = self.tab(key).map(|t| t.sid) {
             self.ctl(sid, json!({ "t": "restart" }));
         }
+    }
+
+    /// Asks a Windows host to let our input reach its administrators' windows.
+    pub fn request_elevation(&mut self, key: u32) {
+        let Some(tab) = self.tab(key) else { return };
+        tab.elev_wait = true;
+        let sid = tab.sid;
+        self.ctl(sid, json!({ "t": "elevate" }));
     }
 
     pub fn set_privacy(&mut self, key: u32, on: bool) {
