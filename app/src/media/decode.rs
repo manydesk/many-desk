@@ -1,8 +1,8 @@
 // Viewer video: H.264 access units → pictures for the GPU. Hardware first — VideoToolbox
-// (macOS, iOS), Media Foundation with DXVA (Windows), VA-API through GStreamer (Linux) —
-// and OpenH264 in software when there is none or it keeps failing (and on Android, for
-// now). Pictures stay in the decoder's YCbCr layout; the stream's SPS says how its
-// YCbCr maps to RGB (BT.601 or BT.709, limited or full range), and the renderer does it.
+// (macOS, iOS), Media Foundation with DXVA (Windows), VA-API through GStreamer (Linux),
+// MediaCodec (Android) — and OpenH264 in software when there is none or it keeps failing.
+// Pictures stay in the decoder's YCbCr layout; the stream's SPS says how its YCbCr maps
+// to RGB (BT.601 or BT.709, limited or full range), and the renderer does it.
 use openh264::decoder::Decoder as H264Decoder;
 use openh264::formats::YUVSource;
 
@@ -13,25 +13,7 @@ use super::gstdec::GstDecoder as HwDecoder;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use super::vtdec::VtDecoder as HwDecoder;
 #[cfg(target_os = "android")]
-use NoHardware as HwDecoder;
-
-/// Android: no hardware path yet (MediaCodec), OpenH264 does it.
-#[cfg(target_os = "android")]
-struct NoHardware;
-
-#[cfg(target_os = "android")]
-impl NoHardware {
-    fn new() -> Result<Self, String> {
-        Err("not on Android yet".into())
-    }
-    fn name(&self) -> &'static str {
-        "none"
-    }
-    fn reset(&mut self) {}
-    fn decode(&mut self, _au: &[u8], _buf: Vec<u8>, _color: Color) -> Result<Option<Picture>, String> {
-        Err("none".into())
-    }
-}
+use super::mcdec::McDecoder as HwDecoder;
 #[cfg(windows)]
 use super::windec::MfDecoder as HwDecoder;
 
@@ -74,7 +56,22 @@ impl Decoder {
 
     /// Ok(Some): a new picture, written into `buf` (a spare buffer, reused). Err: the
     /// stream is broken (ask for a keyframe).
+    /// The picture says which part of the remote display it shows (roi.rs): the region its
+    /// own frame carried (MediaCodec may hand out an earlier frame's picture, and tracks it).
     pub fn decode(&mut self, au: &[u8], buf: Vec<u8>) -> Result<Option<Picture>, String> {
+        let region = super::roi::read(au).unwrap_or(super::roi::FULL);
+        let lags = cfg!(target_os = "android");
+        self.decode_frame(au, buf).map(|p| {
+            p.map(|mut p| {
+                if !(lags && self.hw.is_some()) {
+                    p.region = region;
+                }
+                p
+            })
+        })
+    }
+
+    fn decode_frame(&mut self, au: &[u8], buf: Vec<u8>) -> Result<Option<Picture>, String> {
         if let Some(sps) = nals(au).into_iter().find(|n| n[0] & 0x1f == 7) {
             if let Some(c) = sps_color(sps).filter(|c| *c != self.color || !self.seen_sps) {
                 eprintln!("[decode] stream colour: {} {} range", if c.bt709 { "BT.709" } else { "BT.601" }, if c.full { "full" } else { "limited" });

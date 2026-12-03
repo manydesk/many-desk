@@ -402,11 +402,9 @@ fn run(rx: Receiver<(bool, Vec<u8>)>, sh: Arc<Shared>, ask_key: impl Fn(), camer
         }
         let t0 = Instant::now();
         let buf = sh.spare.lock().unwrap().pop().unwrap_or_default();
-        // the part of the display this frame shows (a zoomed phone's region), else all
-        let region = crate::media::roi::read(&data).unwrap_or(crate::media::roi::FULL);
+        // (each picture says the part of the display it shows: a zoomed phone's region)
         match dec.decode(&data, buf) {
-            Ok(Some(mut pic)) => {
-                pic.region = region;
+            Ok(Some(pic)) => {
                 need_key = false;
                 let t1 = Instant::now();
                 *sh.size.lock().unwrap() = (pic.width, pic.height);
