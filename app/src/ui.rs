@@ -2290,6 +2290,14 @@ impl App {
             if let Some(v) = self.core.tabs[i].video.as_mut() {
                 v.paint(&painter, rect);
             }
+            // the host's UAC prompt or lock screen is up: why the picture stands still
+            if self.core.tabs[i].secure {
+                let g = painter.layout(t("elev.secure"), th::font(13.0, W::Medium), th::TEXT, (stage.width() - 64.0).clamp(120.0, 520.0));
+                let size = g.size() + Vec2::new(28.0, 18.0);
+                let r = Rect::from_min_size(Pos2::new(stage.center().x - size.x / 2.0, stage.bottom() - size.y - 72.0), size);
+                painter.rect_filled(r, 10.0, th::mix(th::WARN, th::SURFACE, 0.12));
+                painter.galley(r.min + Vec2::new(14.0, 9.0), g, th::TEXT);
+            }
             // The host's pointer, sent apart from the picture (macOS and Windows hosts). In
             // control, its shape follows our own pointer with no delay (as AnyDesk does);
             // watching, it sits where the host says.
@@ -2527,7 +2535,7 @@ impl App {
                         }
                         ui.add_space(20.0);
                         if mismatch {
-                            if th::btn(ui, &t("ident.forget"), Btn::Normal).on_hover_text(t("tt.forget")).clicked() {
+                            if th::btn(ui, &t("ident.forget"), Btn::Normal).on_hover_text(t("tt.forgetIdent")).clicked() {
                                 forget = true;
                             }
                             ui.add_space(8.0);

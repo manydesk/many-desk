@@ -107,6 +107,10 @@ pub fn run() -> eframe::Result<()> {
                 }
             };
         }
+        // the elevated copy that "Request elevation" starts: hands the helper over, exits
+        if args.iter().any(|a| a == "--elevated-input") {
+            std::process::exit(platform::elevate::bridge(&args));
+        }
         if args.iter().any(|a| a == "--uninstall-service") {
             let _ = platform::service::uninstall();
             return Ok(());

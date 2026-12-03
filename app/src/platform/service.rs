@@ -314,13 +314,15 @@ pub fn change_elevated(install_it: bool) -> Result<(), String> {
         Err(e) if e == "need administrator" => {}
         other => return other,
     }
-    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(if install_it { "--install-service" } else { "--uninstall-service" }));
     unsafe {
         let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        // no error box of Windows' own (it waited on the screen here for an OK, and the
+        // call with it, when the prompt was cancelled or failed)
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
         info.lpVerb = verb.as_ptr();
         info.lpFile = file.as_ptr();
         info.lpParameters = params.as_ptr();
