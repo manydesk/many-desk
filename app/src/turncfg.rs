@@ -17,6 +17,28 @@ fn udp_urls(urls: &[String]) -> Vec<String> {
     urls.iter().map(|u| u.trim()).filter(|u| u.starts_with("turn:") && !u.contains("transport=tcp")).map(String::from).collect()
 }
 
+/// The TCP and TLS addresses of a list, best first for a network that lets no UDP out:
+/// TLS on 443 (looks like any HTTPS), other TLS, TCP on 80, other TCP.
+fn stream_urls(urls: &[String]) -> Vec<String> {
+    use crate::mdp::turn::{parse_url, Transport};
+    let mut v: Vec<(u8, String)> = urls
+        .iter()
+        .filter_map(|u| {
+            let (t, _, port) = parse_url(u).ok()?;
+            let rank = match (t, port) {
+                (Transport::Tls, 443) => 0,
+                (Transport::Tls, _) => 1,
+                (Transport::Tcp, 80) => 2,
+                (Transport::Tcp, _) => 3,
+                (Transport::Udp, _) => return None,
+            };
+            Some((rank, u.trim().to_string()))
+        })
+        .collect();
+    v.sort_by_key(|(r, _)| *r);
+    v.into_iter().map(|(_, u)| u).collect()
+}
+
 /// The first plain-UDP `turn:` address of a list.
 fn udp_url(urls: &[String]) -> Option<String> {
     udp_urls(urls).into_iter().next()
@@ -84,9 +106,13 @@ pub async fn server(cfg: TurnCfg) -> Result<Option<Server>, String> {
         return Ok(None);
     }
     if cfg.provider == "manual" {
-        let url = udp_url(&cfg.urls).ok_or_else(|| crate::i18n::t("turn.needUrl"))?;
+        let streams = stream_urls(&cfg.urls);
+        let url = udp_url(&cfg.urls).unwrap_or_default();
+        if url.is_empty() && streams.is_empty() {
+            return Err(crate::i18n::t("turn.needUrl"));
+        }
         let more = udp_urls(&cfg.urls).into_iter().skip(1).collect();
-        return Ok(Some(Server { url, username: cfg.username, credential: cfg.credential, more }));
+        return Ok(Some(Server { url, username: cfg.username, credential: cfg.credential, more, streams }));
     }
     let own = cfg.provider == "cloudflare";
     let source = if own { cfg.cf_key_id.as_str() } else { "manydesk" };
@@ -100,9 +126,13 @@ pub async fn server(cfg: TurnCfg) -> Result<Option<Server>, String> {
             c
         }
     };
+    let streams = stream_urls(&creds.urls);
     let mut urls = udp_urls(&creds.urls).into_iter();
-    let url = urls.next().ok_or_else(|| crate::i18n::t("cf.noTurn"))?;
-    Ok(Some(Server { url, username: creds.username, credential: creds.credential, more: urls.collect() }))
+    let url = urls.next().unwrap_or_default();
+    if url.is_empty() && streams.is_empty() {
+        return Err(crate::i18n::t("cf.noTurn"));
+    }
+    Ok(Some(Server { url, username: creds.username, credential: creds.credential, more: urls.collect(), streams }))
 }
 
 /// Settings → TURN → Test: allocates a relay with these settings.
@@ -132,6 +162,10 @@ mod tests {
         let all = ["turn:a:3478?transport=udp", "turn:a:3478?transport=tcp", "turns:a:5349?transport=tcp", "turn:a:443?transport=udp", "turn:a:80?transport=tcp"].map(String::from);
         assert_eq!(udp_urls(&all), ["turn:a:3478?transport=udp", "turn:a:443?transport=udp"]);
         assert!(matches!(ice_creds(&json!({ "iceServers": [] }), "manydesk", "md.noTurn"), Err((k, _)) if k == "md.noTurn"));
+        // without UDP: TLS on 443 first, then other TLS, TCP on 80, other TCP
+        assert_eq!(stream_urls(&all), ["turns:a:5349?transport=tcp", "turn:a:80?transport=tcp", "turn:a:3478?transport=tcp"]);
+        let cf = ["turn:t:3478?transport=udp", "turn:t:3478?transport=tcp", "turns:t:5349?transport=tcp", "turn:t:53?transport=udp", "turn:t:80?transport=tcp", "turns:t:443?transport=tcp"].map(String::from);
+        assert_eq!(stream_urls(&cf), ["turns:t:443?transport=tcp", "turns:t:5349?transport=tcp", "turn:t:80?transport=tcp", "turn:t:3478?transport=tcp"]);
     }
 
     /// Network: the ManyDesk relay's credentials allocate a Cloudflare TURN relay.

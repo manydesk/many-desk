@@ -153,14 +153,12 @@ pub async fn punch(
                     let _ = sock.send_to(&punch, p).await;
                 }
                 if let Some(r) = relay {
-                    let _ = sock.send_to(&r.wrap(*p, &punch), r.server).await;
+                    r.send_to_peer(sock, *p, &punch).await;
                 }
             }
             if let Some((a, relayed, _)) = found {
                 match (relayed, relay) {
-                    (true, Some(r)) => {
-                        let _ = sock.send_to(&r.wrap(a, &punch), r.server).await;
-                    }
+                    (true, Some(r)) => r.send_to_peer(sock, a, &punch).await,
                     _ => {
                         let _ = sock.send_to(&punch, a).await;
                     }
@@ -169,16 +167,38 @@ pub async fn punch(
             next_send = now + Duration::from_millis(80);
         }
         let wait = next_send.saturating_duration_since(Instant::now()).max(Duration::from_millis(5));
-        let Ok(Ok((n, mut from))) = tokio::time::timeout(wait, sock.recv_from(&mut buf)).await else { continue };
-        let mut b = &buf[..n];
+        // a packet: on the UDP socket, or (a relay reached over TCP/TLS) from its stream
+        let stream = relay.and_then(|r| r.stream());
+        let got = match stream {
+            Some(st) => {
+                let until = tokio::time::Instant::now() + wait;
+                tokio::select! {
+                    r = tokio::time::timeout(wait, sock.recv_from(&mut buf)) => match r {
+                        Ok(Ok((n, from))) => Some((n, from, None)),
+                        _ => None,
+                    },
+                    f = st.next(until) => f.map(|f| (0, SocketAddr::from(([0, 0, 0, 0], 0)), Some(f))),
+                }
+            }
+            None => match tokio::time::timeout(wait, sock.recv_from(&mut buf)).await {
+                Ok(Ok((n, from))) => Some((n, from, None)),
+                _ => None,
+            },
+        };
+        let Some((n, mut from, frame)) = got else { continue };
+        let mut b: &[u8] = match &frame {
+            Some(f) => f,
+            None => &buf[..n],
+        };
         let mut relayed = false;
-        if let Some(r) = relay.filter(|r| r.server == from) {
+        let via_relay = frame.is_some() || relay.is_some_and(|r| r.stream().is_none() && r.server == from);
+        if let (true, Some(r)) = (via_relay, relay) {
             let Some((peer, range)) = super::turn::Relay::unwrap(b) else { continue };
             from = peer;
-            b = &buf[range];
+            b = &b[range];
             relayed = true;
             if b.len() == 21 && b[4] == PUNCH && b[0..4] == MAGIC && &b[5..21] == token {
-                let _ = sock.send_to(&r.wrap(from, &ack), r.server).await;
+                r.send_to_peer(sock, from, &ack).await;
                 // fallthrough below handles `found`
             }
         }

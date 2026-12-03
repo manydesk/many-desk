@@ -85,6 +85,11 @@ pub struct Session {
     /// our TURN allocation (when configured and reachable)
     relay: Mutex<Option<turn::Relay>>,
     relayed: AtomicBool,
+    /// how our relay reaches the TURN server ("udp", "tcp", "tls"), for the stats line
+    relay_via: Mutex<&'static str>,
+    /// no address of the TURN server answered at all (UDP, TCP or TLS): a failed
+    /// connection then says so rather than "NAT"
+    relay_unreachable: AtomicBool,
     closed: AtomicBool,
     /// host: the viewer may open TCP tunnels (the Tunnel permission)
     tunnel_ok: AtomicBool,
@@ -529,8 +534,12 @@ async fn establish(me: Arc<Session>, peer: Peer) -> Result<(), String> {
         if let Some(r) = &relay {
             r.release(&sock).await;
         }
-        return Err("noroute".into());
+        // this network reaches neither the peer nor the relay: say that, not "NAT"
+        return Err(if relay.is_none() && me.relay_unreachable.load(Ordering::Relaxed) { "noroute-turn" } else { "noroute" }.into());
     };
+    if let Some(r) = relay.as_ref().filter(|_| relayed) {
+        *me.relay_via.lock().unwrap() = r.transport().name();
+    }
     *me.path.lock().unwrap() = Some(path);
     me.relayed.store(relayed, Ordering::Relaxed);
     let runtime = Arc::new(quinn::TokioRuntime);
@@ -625,7 +634,7 @@ async fn establish(me: Arc<Session>, peer: Peer) -> Result<(), String> {
         }
     });
 
-    me.emit(json!({ "e": "open", "path": path.to_string(), "lan": !relayed && net::is_private(path.ip()), "relay": relayed }));
+    me.emit(json!({ "e": "open", "path": path.to_string(), "lan": !relayed && net::is_private(path.ip()), "relay": relayed, "via": *me.relay_via.lock().unwrap() }));
     let watch = me.clone();
     crate::rt::spawn(async move {
         let reason = conn.closed().await;
@@ -651,6 +660,7 @@ impl Session {
         let mut sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.map_err(err)?;
         let mut cands = net::gather(&sock, &stun).await;
         let mut relay = None;
+        let mut unreachable = false;
         if let Some(t) = turn {
             for attempt in 0..3 {
                 match turn::Relay::allocate_any(&sock, &t).await {
@@ -667,7 +677,10 @@ impl Session {
                         cands = net::gather(&sock, &stun).await;
                         continue;
                     }
-                    Err(e) if e.is_empty() => eprintln!("[turn] no address of {} answered", t.url),
+                    Err(e) if e.is_empty() => {
+                        eprintln!("[turn] no address of the TURN server answered (UDP, TCP or TLS)");
+                        unreachable = true;
+                    }
                     Err(e) => eprintln!("[turn] {e}"),
                 }
                 break;
@@ -699,6 +712,8 @@ impl Session {
             path: Mutex::new(None),
             relay: Mutex::new(relay),
             relayed: AtomicBool::new(false),
+            relay_via: Mutex::new("udp"),
+            relay_unreachable: AtomicBool::new(unreachable),
             closed: AtomicBool::new(false),
             tunnel_ok: AtomicBool::new(false),
             tunnel_revoked: tokio::sync::Notify::new(),
@@ -1005,7 +1020,7 @@ impl Session {
     pub fn stats(&self) -> Value {
         let path = *self.path.lock().unwrap();
         let mut out = json!({
-            "path": path.map(|p| p.to_string()), "relay": self.relayed.load(Ordering::Relaxed),
+            "path": path.map(|p| p.to_string()), "relay": self.relayed.load(Ordering::Relaxed), "via": *self.relay_via.lock().unwrap(),
             "lan": !self.relayed.load(Ordering::Relaxed) && path.map(|p| net::is_private(p.ip())).unwrap_or(false),
             "framesIn": self.frames_in.load(Ordering::Relaxed), "bytesIn": self.bytes_in.load(Ordering::Relaxed),
         });

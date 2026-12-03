@@ -1,12 +1,15 @@
-// TURN relay for MDP (RFC 5766/8656 over UDP), used only when hole punching finds no
-// direct path. The relayed address is one more candidate for the peer; the same UDP
-// socket that punches and later carries QUIC talks to the TURN server:
+// TURN relay for MDP (RFC 5766/8656), used only when hole punching finds no direct path.
+// The relayed address is one more candidate for the peer. We reach the TURN server over
+// the session's own UDP socket (the one that punches and later carries QUIC) — or, on a
+// network that lets no UDP out, over a TCP or TLS connection of its own (TLS on 443 looks
+// like any web traffic). The relayed side is UDP either way: the peer cannot tell.
 //
 //   setup:    Allocate (long-term credentials) → relayed address
 //   punching: CreatePermission for the peer's addresses; punches through Send indications,
 //             replies arrive as Data indications
-//   session:  ChannelBind → ChannelData (4-byte header) both ways; Refresh + ChannelBind
-//             again every 4 minutes. RelaySocket gives QUIC a plain UDP view of all this.
+//   session:  ChannelBind → ChannelData (4-byte header; over a stream padded to 4 bytes)
+//             both ways; Refresh + ChannelBind again every 4 minutes. RelaySocket gives
+//             QUIC a plain UDP view of all this.
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
@@ -20,8 +23,9 @@ use md5::{Digest, Md5};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use sha1::Sha1;
-use tokio::io::ReadBuf;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 
 const MAGIC: u32 = 0x2112_a442;
 const ALLOCATE: u16 = 0x0003;
@@ -69,6 +73,9 @@ pub struct Server {
     /// further UDP addresses of the same server, tried in turn when `url` does not answer
     /// (a network that blocks UDP 3478 may let 443 or 53 through)
     pub more: Vec<String>,
+    /// its TCP (`turn:…?transport=tcp`) and TLS (`turns:`) addresses, best first: for a
+    /// network that lets no UDP out at all
+    pub streams: Vec<String>,
 }
 
 // ---- STUN messages ----
@@ -205,33 +212,215 @@ pub struct Relay {
     /// our address on the TURN server (a candidate for the peer)
     pub relayed: SocketAddr,
     auth: Mutex<Auth>,
+    /// the connection to the server when it is not the session's UDP socket
+    stream: Option<Arc<Stream>>,
 }
 
 impl fmt::Debug for Relay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Relay({} via {})", self.relayed, self.server)
+        write!(f, "Relay({} via {} over {})", self.relayed, self.server, self.transport().name())
     }
 }
 
+/// How long one UDP address of the server gets to answer an Allocate.
+const UDP_WAIT: Duration = Duration::from_secs(2);
+/// Silence on UDP for this long and the TCP/TLS addresses start trying too.
+const STREAM_AFTER: Duration = Duration::from_secs(1);
+/// How long one TCP/TLS address gets: connect, handshake and Allocate.
+const STREAM_WAIT: Duration = Duration::from_secs(5);
+
+/// How a TURN url is reached.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Transport {
+    Udp,
+    Tcp,
+    Tls,
+}
+
+impl Transport {
+    pub fn name(self) -> &'static str {
+        match self {
+            Transport::Udp => "udp",
+            Transport::Tcp => "tcp",
+            Transport::Tls => "tls",
+        }
+    }
+}
+
+/// `turn:host[:port][?transport=udp|tcp]` or `turns:host[:port]`: (transport, host, port).
+pub fn parse_url(url: &str) -> Result<(Transport, String, u16), String> {
+    let (scheme, rest) = url.trim().split_once(':').ok_or("bad TURN url")?;
+    let (hostport, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let tcp = query.contains("transport=tcp");
+    let t = match scheme {
+        "turn" if tcp => Transport::Tcp,
+        "turn" => Transport::Udp,
+        "turns" => Transport::Tls,
+        _ => return Err("bad TURN url".into()),
+    };
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()),
+        _ => (hostport.to_string(), if t == Transport::Tls { 5349 } else { 3478 }),
+    };
+    if host.is_empty() {
+        return Err("bad TURN url".into());
+    }
+    Ok((t, host, port))
+}
+
 async fn resolve(url: &str) -> Result<SocketAddr, String> {
-    // turn:host[:port][?transport=udp] — TCP/TLS transports are not supported here.
-    let (scheme, rest) = url.split_once(':').ok_or("bad TURN url")?;
-    if scheme != "turn" {
-        return Err("only turn: (UDP) is supported".into());
+    let (_, host, port) = parse_url(url)?;
+    let mut addrs = tokio::net::lookup_host(format!("{host}:{port}")).await.map_err(|e| e.to_string())?;
+    addrs.find(|a| a.is_ipv4()).ok_or_else(|| "no IPv4 address".into())
+}
+
+// ---- a TCP or TLS connection to the server ----
+
+/// Our end of a stream to the TURN server: whole frames (STUN messages, ChannelData) go
+/// out through `tx` and come in through `rx`, a reader and a writer task doing the rest.
+/// The connection closes when the last sender is gone.
+pub struct Stream {
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    pub transport: Transport,
+}
+
+impl fmt::Debug for Stream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Stream({})", self.transport.name())
     }
-    let (host, query) = rest.split_once('?').unwrap_or((rest, ""));
-    if query.contains("transport=tcp") {
-        return Err("only UDP transport is supported".into());
+}
+
+/// How long a frame starting with these 4 bytes is, padding included: a STUN message
+/// (20-byte header + body) or ChannelData (4-byte header + data, padded to 4 on a stream).
+fn frame_len(head: [u8; 4]) -> usize {
+    let len = u16::from_be_bytes([head[2], head[3]]) as usize;
+    if (0x40..0x80).contains(&head[0]) {
+        (4 + len + 3) & !3
+    } else {
+        20 + len
     }
-    let host = if host.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) { host.to_string() } else { format!("{host}:3478") };
-    tokio::net::lookup_host(host).await.map_err(|e| e.to_string())?.find(|a| a.is_ipv4()).ok_or_else(|| "no IPv4 address".into())
+}
+
+/// ChannelData for the stream: padded to a multiple of 4 bytes (RFC 8656 §12.5).
+fn pad4(mut b: Vec<u8>) -> Vec<u8> {
+    while b.len() % 4 != 0 {
+        b.push(0);
+    }
+    b
+}
+
+impl Stream {
+    /// Connects to `url` (a TCP or TLS one) within `wait`.
+    pub async fn connect(url: &str, wait: Duration) -> Result<Arc<Stream>, String> {
+        let (transport, host, _) = parse_url(url)?;
+        let addr = resolve(url).await?;
+        let tcp = tokio::time::timeout(wait, tokio::net::TcpStream::connect(addr)).await.map_err(|_| NO_ANSWER.to_string())?.map_err(|e| e.to_string())?;
+        let _ = tcp.set_nodelay(true);
+        match transport {
+            Transport::Tcp => Ok(Self::run(tcp, transport)),
+            Transport::Tls => {
+                let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+                let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| e.to_string())?
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                let name = rustls::pki_types::ServerName::try_from(host).map_err(|e| e.to_string())?;
+                let tls = tokio::time::timeout(wait, tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, tcp))
+                    .await
+                    .map_err(|_| NO_ANSWER.to_string())?
+                    .map_err(|e| format!("TLS: {e}"))?;
+                Ok(Self::run(tls, transport))
+            }
+            Transport::Udp => Err("not a stream".into()),
+        }
+    }
+
+    fn run<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static>(io: S, transport: Transport) -> Arc<Stream> {
+        let (mut rd, mut wr) = tokio::io::split(io);
+        let (tx, mut out) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (inc, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        crate::rt::spawn(async move {
+            while let Some(b) = out.recv().await {
+                if wr.write_all(&b).await.is_err() {
+                    break;
+                }
+            }
+            // nobody sends any more: close, and the server closes its side (the reader ends)
+            let _ = wr.shutdown().await;
+        });
+        crate::rt::spawn(async move {
+            let mut head = [0u8; 4];
+            loop {
+                if rd.read_exact(&mut head).await.is_err() {
+                    break;
+                }
+                let n = frame_len(head);
+                let mut b = vec![0u8; n];
+                b[..4].copy_from_slice(&head);
+                if n > 4 && rd.read_exact(&mut b[4..]).await.is_err() {
+                    break;
+                }
+                if inc.send(b).is_err() {
+                    break;
+                }
+            }
+        });
+        Arc::new(Stream { tx, rx: tokio::sync::Mutex::new(rx), transport })
+    }
+
+    pub fn send(&self, b: Vec<u8>) {
+        let _ = self.tx.send(b);
+    }
+
+    /// The next frame from the server, until `until`.
+    pub async fn next(&self, until: tokio::time::Instant) -> Option<Vec<u8>> {
+        let mut rx = self.rx.lock().await;
+        tokio::time::timeout_at(until, rx.recv()).await.ok().flatten()
+    }
+}
+
+/// Where requests to the server go: the session's UDP socket, or a stream.
+enum Io<'a> {
+    Udp(&'a UdpSocket, SocketAddr),
+    Stream(&'a Stream),
+}
+
+impl Io<'_> {
+    async fn send(&self, b: &[u8]) -> Result<(), String> {
+        match self {
+            Io::Udp(sock, server) => sock.send_to(b, *server).await.map(|_| ()).map_err(|e| e.to_string()),
+            Io::Stream(st) => {
+                st.send(b.to_vec());
+                Ok(())
+            }
+        }
+    }
+
+    /// A packet from the server into `buf`, until `until`; other senders are skipped.
+    async fn recv(&self, buf: &mut [u8], until: tokio::time::Instant) -> Option<usize> {
+        match self {
+            Io::Udp(sock, server) => loop {
+                let (n, from) = tokio::time::timeout_at(until, sock.recv_from(buf)).await.ok()?.ok()?;
+                if from == *server {
+                    return Some(n);
+                }
+            },
+            Io::Stream(st) => {
+                let f = st.next(until).await?;
+                let n = f.len().min(buf.len());
+                buf[..n].copy_from_slice(&f[..n]);
+                Some(n)
+            }
+        }
+    }
 }
 
 /// Sends `req` (built by `make` with the current auth) and waits for its answer,
 /// retrying once with fresh realm/nonce on 401/438. Other packets are ignored.
 async fn transact<'b>(
-    sock: &UdpSocket,
-    server: SocketAddr,
+    io: &Io<'_>,
     auth: &mut Option<Auth>,
     creds: (&str, &str),
     make: impl Fn(&[u8; 12], Option<&Auth>) -> Vec<u8>,
@@ -241,14 +430,13 @@ async fn transact<'b>(
         let txid: [u8; 12] = rand::random();
         let req = make(&txid, auth.as_ref());
         let mut answer = None;
-        'retry: for wait in [500u64, 1000, 1500] {
-            sock.send_to(&req, server).await.map_err(|e| e.to_string())?;
-            let until = tokio::time::Instant::now() + Duration::from_millis(wait);
+        // (a stream delivers or fails by itself: no resending there, one longer wait)
+        let waits: &[u64] = if matches!(io, Io::Stream(_)) { &[3000] } else { &[500, 1000, 1500] };
+        'retry: for wait in waits {
+            io.send(&req).await?;
+            let until = tokio::time::Instant::now() + Duration::from_millis(*wait);
             loop {
-                let Ok(Ok((n, from))) = tokio::time::timeout_at(until, sock.recv_from(buf)).await else { continue 'retry };
-                if from != server {
-                    continue;
-                }
+                let Some(n) = io.recv(buf, until).await else { continue 'retry };
                 if parse(&buf[..n]).is_some_and(|p| p.txid == txid) {
                     answer = Some(n);
                     break 'retry;
@@ -271,22 +459,37 @@ async fn transact<'b>(
                 *auth = Some(Auth { user: creds.0.to_string(), realm, nonce, key });
             }
             Some(code) => return Err(format!("TURN error {code}")),
-            None => return Err("TURN: bad answer".into()),
+            None => {
+                if std::env::var_os("MANYDESK_TURN_DEBUG").is_some() {
+                    eprintln!("[turn] bad answer: kind {:#06x} {:02x?}", p.kind, &buf[..n.min(64)]);
+                }
+                return Err("TURN: bad answer".into());
+            }
         }
     }
     Err("TURN: authentication failed".into())
 }
 
 impl Relay {
-    /// Allocates a relayed address on `server` from this socket.
+    /// Allocates a relayed address on `server` (its `url`) from this socket.
     pub async fn allocate(sock: &UdpSocket, server: &Server) -> Result<Relay, String> {
         let addr = resolve(&server.url).await?;
+        Self::allocate_on(&Io::Udp(sock, addr), addr, None, server).await
+    }
+
+    /// Allocates over a TCP or TLS connection of its own to `server.url`.
+    pub async fn allocate_stream(server: &Server) -> Result<Relay, String> {
+        let st = Stream::connect(&server.url, STREAM_WAIT).await?;
+        let addr = resolve(&server.url).await?;
+        Self::allocate_on(&Io::Stream(&st), addr, Some(st.clone()), server).await
+    }
+
+    async fn allocate_on(io: &Io<'_>, addr: SocketAddr, stream: Option<Arc<Stream>>, server: &Server) -> Result<Relay, String> {
         let mut auth = None;
         let mut buf = vec![0u8; 1500];
         let creds = (server.username.as_str(), server.credential.as_str());
         let n = transact(
-            sock,
-            addr,
+            io,
             &mut auth,
             creds,
             |txid, a| {
@@ -303,23 +506,83 @@ impl Relay {
         let p = parse(&buf[..n]).ok_or("TURN: bad answer")?;
         let relayed = p.get(A_RELAYED).and_then(parse_xor_addr).ok_or("TURN: no relayed address")?;
         let _mapped = p.get(A_MAPPED).and_then(parse_xor_addr);
-        Ok(Relay { server: addr, relayed, auth: Mutex::new(auth.ok_or("TURN: no auth")?) })
+        Ok(Relay { server: addr, relayed, auth: Mutex::new(auth.ok_or("TURN: no auth")?), stream })
     }
 
-    /// Allocates through the first of the server's addresses that answers (`url`, then
-    /// `more`), 6 s each. Returns the address used. Only silence moves on to the next
-    /// address; an answer that refuses (credentials, 437) is the result. "" = none answered.
-    pub async fn allocate_any(sock: &UdpSocket, server: &Server) -> Result<(String, Relay), String> {
-        for url in std::iter::once(&server.url).chain(&server.more) {
-            let one = Server { url: url.clone(), more: vec![], ..server.clone() };
-            match tokio::time::timeout(Duration::from_secs(6), Relay::allocate(sock, &one)).await {
-                Ok(Ok(r)) => return Ok((url.clone(), r)),
-                Ok(Err(e)) if e == NO_ANSWER => eprintln!("[turn] no answer from {url}"),
-                Ok(Err(e)) => return Err(e),
-                Err(_) => eprintln!("[turn] no answer from {url}"),
+    /// How we reach the server.
+    pub fn transport(&self) -> Transport {
+        self.stream.as_ref().map_or(Transport::Udp, |s| s.transport)
+    }
+
+    /// The stream to the server, if it is not the session's UDP socket.
+    pub fn stream(&self) -> Option<&Arc<Stream>> {
+        self.stream.as_ref()
+    }
+
+    /// Sends `data` to `peer` through the relay (a Send indication).
+    pub async fn send_to_peer(&self, sock: &UdpSocket, peer: SocketAddr, data: &[u8]) {
+        let m = self.wrap(peer, data);
+        match &self.stream {
+            Some(st) => st.send(m),
+            None => {
+                let _ = sock.send_to(&m, self.server).await;
             }
         }
-        Err(String::new())
+    }
+
+    /// Allocates through the first of the server's addresses that answers. UDP first
+    /// (`url`, then `more`, 2 s each): it shares the session's socket, the best path. After
+    /// 1 s of UDP silence the TCP/TLS addresses (`streams`) start too, one after another —
+    /// a network that lets no UDP out still reaches TLS on 443 — and the first relay
+    /// wins. Only silence moves on; an answer that refuses (credentials, 437) is the
+    /// result. Returns the address used; Err("") when none answered at all.
+    pub async fn allocate_any(sock: &UdpSocket, server: &Server) -> Result<(String, Relay), String> {
+        let udp = async {
+            for url in std::iter::once(&server.url).chain(&server.more).filter(|u| !u.is_empty()) {
+                let one = Server { url: url.clone(), more: vec![], streams: vec![], ..server.clone() };
+                match tokio::time::timeout(UDP_WAIT, Relay::allocate(sock, &one)).await {
+                    Ok(Ok(r)) => return Ok((url.clone(), r)),
+                    Ok(Err(e)) if e == NO_ANSWER => eprintln!("[turn] no answer from {url}"),
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => eprintln!("[turn] no answer from {url}"),
+                }
+            }
+            Err(String::new())
+        };
+        let streams = async {
+            tokio::time::sleep(STREAM_AFTER).await;
+            for url in &server.streams {
+                let one = Server { url: url.clone(), more: vec![], streams: vec![], ..server.clone() };
+                match tokio::time::timeout(STREAM_WAIT, Relay::allocate_stream(&one)).await {
+                    Ok(Ok(r)) => return Ok((url.clone(), r)),
+                    // the server refused (credentials, 437): that is the answer
+                    Ok(Err(e)) if e.starts_with("TURN") => return Err(e),
+                    // could not reach it (blocked, reset, TLS cut by a filter): the next one
+                    Ok(Err(e)) => eprintln!("[turn] {url}: {e}"),
+                    Err(_) => eprintln!("[turn] no answer from {url}"),
+                }
+            }
+            Err(String::new())
+        };
+        tokio::pin!(udp, streams);
+        // the first relay wins; one side's failure waits for the other's answer
+        let (mut udp_done, mut streams_done) = (None, None);
+        loop {
+            tokio::select! {
+                r = &mut udp, if udp_done.is_none() => match r {
+                    Ok(x) => return Ok(x),
+                    Err(e) => udp_done = Some(e),
+                },
+                r = &mut streams, if streams_done.is_none() => match r {
+                    Ok(x) => return Ok(x),
+                    Err(e) => streams_done = Some(e),
+                },
+            }
+            if let (Some(a), Some(b)) = (&udp_done, &streams_done) {
+                // a refusal says more than silence
+                return Err(if a.is_empty() { b.clone() } else { a.clone() });
+            }
+        }
     }
 
     async fn request(&self, sock: &UdpSocket, kind: u16, attrs: &[(u16, Vec<u8>)]) -> Result<(), String> {
@@ -330,9 +593,12 @@ impl Relay {
         // which does not change for the same server, so the derived key is reused.
         let key = a.key.clone();
         let mut buf = vec![0u8; 1500];
+        let io = match &self.stream {
+            Some(st) => Io::Stream(st),
+            None => Io::Udp(sock, self.server),
+        };
         let r = transact(
-            sock,
-            self.server,
+            &io,
             &mut auth,
             (&creds.0, &creds.1),
             |txid, a| {
@@ -412,7 +678,12 @@ impl Relay {
 
     /// Gives the allocation back (a Refresh with lifetime 0), when it is not used.
     pub async fn release(&self, sock: &UdpSocket) {
-        let _ = sock.send_to(&self.release_msg(), self.server).await;
+        match &self.stream {
+            Some(st) => st.send(self.release_msg()),
+            None => {
+                let _ = sock.send_to(&self.release_msg(), self.server).await;
+            }
+        }
     }
 
     fn release_msg(&self) -> Vec<u8> {
@@ -446,6 +717,19 @@ pub struct RelaySocket {
     peer: SocketAddr,
 }
 
+impl RelaySocket {
+    /// Sends a request or ChannelData to the server, however it is reached.
+    fn to_server(&self, b: Vec<u8>) -> io::Result<()> {
+        match &self.relay.stream {
+            Some(st) => {
+                st.send(pad4(b));
+                Ok(())
+            }
+            None => self.io.try_send_to(&b, self.relay.server).map(|_| ()),
+        }
+    }
+}
+
 impl fmt::Debug for RelaySocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "RelaySocket({:?} → {})", self.relay, self.peer)
@@ -462,7 +746,7 @@ impl RelaySocket {
                 tokio::time::sleep(Duration::from_secs(240)).await;
                 let Some(s) = weak.upgrade() else { break };
                 for m in s.relay.keepalive(s.peer) {
-                    let _ = s.io.send_to(&m, s.relay.server).await;
+                    let _ = s.to_server(m);
                 }
             }
         });
@@ -473,18 +757,18 @@ impl RelaySocket {
         if dest != self.peer {
             return self.io.try_send_to(data, dest).map(|_| ());
         }
-        let mut b = Vec::with_capacity(data.len() + 4);
+        let mut b = Vec::with_capacity(data.len() + 7);
         b.extend_from_slice(&CHANNEL.to_be_bytes());
         b.extend_from_slice(&(data.len() as u16).to_be_bytes());
         b.extend_from_slice(data);
-        self.io.try_send_to(&b, self.relay.server).map(|_| ())
+        self.to_server(b)
     }
 }
 
 impl Drop for RelaySocket {
     fn drop(&mut self) {
         // Free the allocation right away instead of letting it time out.
-        let _ = self.io.try_send_to(&self.relay.release_msg(), self.relay.server);
+        let _ = self.to_server(self.relay.release_msg());
     }
 }
 
@@ -493,6 +777,10 @@ struct Poller(Arc<RelaySocket>);
 
 impl UdpPoller for Poller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        // (a stream takes everything: its queue goes out as the connection allows)
+        if self.0.relay.stream.is_some() {
+            return Poll::Ready(Ok(()));
+        }
         self.0.io.poll_send_ready(cx)
     }
 }
@@ -515,6 +803,9 @@ impl AsyncUdpSocket for RelaySocket {
     }
 
     fn poll_recv(&self, cx: &mut Context, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> Poll<io::Result<usize>> {
+        if let Some(st) = &self.relay.stream {
+            return self.poll_recv_stream(st, cx, bufs, meta);
+        }
         loop {
             let mut rb = ReadBuf::new(&mut bufs[0]);
             let from = match self.io.poll_recv_from(cx, &mut rb) {
@@ -553,9 +844,109 @@ impl AsyncUdpSocket for RelaySocket {
     }
 }
 
+impl RelaySocket {
+    /// poll_recv when the server is reached over a stream: its frames, unwrapped.
+    fn poll_recv_stream(&self, st: &Stream, cx: &mut Context, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> Poll<io::Result<usize>> {
+        let Ok(mut rx) = st.rx.try_lock() else {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        };
+        loop {
+            let f = match rx.poll_recv(cx) {
+                Poll::Ready(Some(f)) => f,
+                Poll::Ready(None) => return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "TURN connection closed"))),
+                Poll::Pending => return Poll::Pending,
+            };
+            match unwrap(&f, Some(self.peer)) {
+                Some((peer, r)) => {
+                    let len = r.len().min(bufs[0].len());
+                    bufs[0][..len].copy_from_slice(&f[r.start..r.start + len]);
+                    meta[0] = RecvMeta { addr: peer, len, stride: len, ecn: None, dst_ip: None };
+                    return Poll::Ready(Ok(1));
+                }
+                None => {
+                    if self.relay.on_answer(&f) {
+                        for m in self.relay.keepalive(self.peer) {
+                            let _ = self.to_server(m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn urls_say_how_to_reach_the_server() {
+        assert_eq!(parse_url("turn:t.example:3478?transport=udp").unwrap(), (Transport::Udp, "t.example".into(), 3478));
+        assert_eq!(parse_url("turn:t.example:80?transport=tcp").unwrap(), (Transport::Tcp, "t.example".into(), 80));
+        assert_eq!(parse_url("turns:t.example:443?transport=tcp").unwrap(), (Transport::Tls, "t.example".into(), 443));
+        assert_eq!(parse_url("turns:t.example").unwrap(), (Transport::Tls, "t.example".into(), 5349));
+        assert_eq!(parse_url("turn:t.example").unwrap(), (Transport::Udp, "t.example".into(), 3478));
+        assert!(parse_url("stun:t.example").is_err());
+    }
+
+    #[test]
+    fn stream_frames_have_their_length() {
+        // STUN: 20-byte header + body; ChannelData: 4 + data, padded to 4 on a stream
+        assert_eq!(frame_len([0x01, 0x01, 0x00, 0x18]), 20 + 24);
+        assert_eq!(frame_len([0x40, 0x00, 0x00, 0x05]), 12);
+        assert_eq!(frame_len([0x40, 0x00, 0x00, 0x08]), 12);
+        assert_eq!(pad4(vec![1, 2, 3, 4, 5]).len(), 8);
+        assert_eq!(pad4(vec![1, 2, 3, 4]).len(), 4);
+        // padded ChannelData still unwraps to just its data
+        let cd = pad4(vec![0x40, 0x00, 0x00, 0x03, 7, 8, 9]);
+        let peer: SocketAddr = "203.0.113.5:4000".parse().unwrap();
+        assert_eq!(unwrap(&cd, Some(peer)), Some((peer, 4..7)));
+    }
+
+    /// Network: one Cloudflare relay lets another Cloudflare relay's address in (both
+    /// sides relayed: a network without UDP on one end, a symmetric NAT on the other).
+    #[test]
+    #[ignore = "network"]
+    fn a_relay_permits_another_relay() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        rt.block_on(async {
+            let server = crate::turncfg::server(crate::store::Store::default().turn).await.unwrap().unwrap();
+            let sock = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+            let (_, a) = Relay::allocate_any(&sock, &server).await.unwrap();
+            let tls = server.streams.iter().find(|u| u.contains(":443")).unwrap().clone();
+            let b = Relay::allocate_stream(&Server { url: tls, more: vec![], streams: vec![], ..server.clone() }).await.unwrap();
+            let ab = a.permit(&sock, &[b.relayed]).await;
+            let ba = b.permit(&sock, &[a.relayed]).await;
+            eprintln!("UDP relay {} lets {} in: {ab:?}; TLS relay lets the other in: {ba:?}", a.relayed, b.relayed);
+            assert!(ab.is_ok() && ba.is_ok());
+        });
+    }
+
+    /// Network: the ManyDesk relay's credentials allocate over TLS on 443 and TCP on 80
+    /// (what a network without UDP gets).
+    #[test]
+    #[ignore = "network"]
+    fn turn_allocates_over_tls_and_tcp() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        rt.block_on(async {
+            let cfg = crate::store::Store::default().turn;
+            let server = crate::turncfg::server(cfg).await.unwrap().unwrap();
+            for want in ["turns:", "turn:"] {
+                let url = server.streams.iter().find(|u| u.starts_with(want) && (u.contains(":443") || u.contains(":80"))).expect("a stream url").clone();
+                let one = Server { url: url.clone(), more: vec![], streams: vec![], ..server.clone() };
+                let r = Relay::allocate_stream(&one).await.unwrap_or_else(|e| panic!("{url}: {e}"));
+                eprintln!("{url} → {r:?}");
+                assert!(r.relayed.port() > 0);
+                // a permission works over the stream too
+                let sock = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+                r.permit(&sock, &["8.8.8.8:4000".parse().unwrap()]).await.unwrap_or_else(|e| panic!("{url}: permission: {e}"));
+                r.release(&sock).await;
+            }
+        });
+    }
 
     /// MANYDESK_TEST_TURN="turn:host:3478|user|pass" cargo test turn_allocates -- --ignored
     #[test]
@@ -563,7 +954,7 @@ mod tests {
     fn turn_allocates() {
         let spec = std::env::var("MANYDESK_TEST_TURN").unwrap();
         let p: Vec<&str> = spec.split('|').collect();
-        let server = Server { url: p[0].into(), username: p[1].into(), credential: p[2].into(), more: vec![] };
+        let server = Server { url: p[0].into(), username: p[1].into(), credential: p[2].into(), more: vec![], streams: vec![] };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let sock = UdpSocket::bind("0.0.0.0:0").await.unwrap();
