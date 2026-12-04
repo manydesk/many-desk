@@ -3152,6 +3152,7 @@ fn fmt_stats(st: &Value, bytes: u64, prev: &mut Option<(u64, Instant)>, fps: f64
         // a relay reached over TCP/TLS (the network lets no UDP out): say so
         match st["via"].as_str() {
             Some(v @ ("tcp" | "tls")) => format!("{} · {}", t("st.relay"), v.to_uppercase()),
+            Some(v @ ("tcp+proxy" | "tls+proxy")) => format!("{} · {} · {}", t("st.relay"), v[..3].to_uppercase(), t("st.proxy")),
             _ => t("st.relay"),
         }
     } else if st["lan"].as_bool().unwrap_or(false) {

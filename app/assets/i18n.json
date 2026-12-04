@@ -466,7 +466,21 @@
    "upd.allow": "ManyDesk-ə tətbiq quraşdırmağa icazə verin, sonra yenidən «Yenilə» basın.",
    "upd.failed": "Yeniləmə quraşdırılmadı: {e}",
    "tray.open": "ManyDesk-i aç",
-   "tray.quit": "Çıxış"
+   "tray.quit": "Çıxış",
+   "proxy.title": "Proxy",
+   "proxy.hint": "Yalnız proxy ilə internetə çıxan şəbəkələr üçün (ofis, korporativ şəbəkə). Siqnal kanalları və TLS üzərindən relay proxy ilə gedir; proxy cavab verməsə — birbaşa.",
+   "proxy.auto": "Avtomatik (tövsiyə olunur)",
+   "proxy.manual": "HTTP proxy",
+   "proxy.off": "Proxy-siz",
+   "proxy.host": "Server",
+   "proxy.port": "Port",
+   "proxy.user": "İstifadəçi (istəyə görə)",
+   "proxy.pass": "Şifrə",
+   "proxy.found": "Sistem proxy-si: {p}",
+   "proxy.none": "Sistemdə proxy təyin olunmayıb — birbaşa qoşulur.",
+   "proxy.offHint": "Hər şey birbaşa qoşulur, sistem proxy-si nəzərə alınmır.",
+   "proxy.saved": "Saxlanıldı — yeni bağlantılara aiddir",
+   "st.proxy": "proxy"
   },
   "en": {
    "home": "Home",
@@ -928,7 +942,21 @@
    "upd.allow": "Allow ManyDesk to install apps, then tap Update again.",
    "upd.failed": "The update was not installed: {e}",
    "tray.open": "Open ManyDesk",
-   "tray.quit": "Quit"
+   "tray.quit": "Quit",
+   "proxy.title": "Proxy",
+   "proxy.hint": "For networks that reach the internet only through a proxy (office, corporate). The signalling channels and the relay over TLS go through it; if the proxy does not answer, directly.",
+   "proxy.auto": "Auto-detect (recommended)",
+   "proxy.manual": "HTTP proxy",
+   "proxy.off": "No proxy",
+   "proxy.host": "Server",
+   "proxy.port": "Port",
+   "proxy.user": "User (optional)",
+   "proxy.pass": "Password",
+   "proxy.found": "System proxy: {p}",
+   "proxy.none": "The system has no proxy set — connecting directly.",
+   "proxy.offHint": "Everything connects directly; the system proxy is ignored.",
+   "proxy.saved": "Saved — applies to new connections",
+   "st.proxy": "proxy"
   },
   "ru": {
    "home": "Главная",
@@ -1390,7 +1418,21 @@
    "upd.allow": "Разрешите ManyDesk устанавливать приложения, затем снова нажмите «Обновить».",
    "upd.failed": "Обновление не установлено: {e}",
    "tray.open": "Открыть ManyDesk",
-   "tray.quit": "Выход"
+   "tray.quit": "Выход",
+   "proxy.title": "Прокси",
+   "proxy.hint": "Для сетей, где выход в интернет только через прокси (офис, корпоративная сеть). Сигнальные каналы и ретранслятор по TLS идут через него; если прокси не отвечает — напрямую.",
+   "proxy.auto": "Автоопределение (рекомендуется)",
+   "proxy.manual": "HTTP-прокси",
+   "proxy.off": "Без прокси",
+   "proxy.host": "Сервер",
+   "proxy.port": "Порт",
+   "proxy.user": "Пользователь (необязательно)",
+   "proxy.pass": "Пароль",
+   "proxy.found": "Системный прокси: {p}",
+   "proxy.none": "В системе прокси не задан — подключение напрямую.",
+   "proxy.offHint": "Всё подключается напрямую; системный прокси не используется.",
+   "proxy.saved": "Сохранено — для новых подключений",
+   "st.proxy": "прокси"
   },
   "tr": {
    "home": "Ana sayfa",
@@ -1852,7 +1894,21 @@
    "upd.allow": "ManyDesk’in uygulama yüklemesine izin verin, sonra tekrar Güncelle’ye dokunun.",
    "upd.failed": "Güncelleme yüklenmedi: {e}",
    "tray.open": "ManyDesk’i aç",
-   "tray.quit": "Çıkış"
+   "tray.quit": "Çıkış",
+   "proxy.title": "Proxy",
+   "proxy.hint": "İnternete yalnızca proxy üzerinden çıkan ağlar için (ofis, kurumsal ağ). Sinyal kanalları ve TLS üzerinden aktarıcı ondan geçer; proxy yanıt vermezse doğrudan.",
+   "proxy.auto": "Otomatik algıla (önerilen)",
+   "proxy.manual": "HTTP proxy",
+   "proxy.off": "Proxy yok",
+   "proxy.host": "Sunucu",
+   "proxy.port": "Port",
+   "proxy.user": "Kullanıcı (isteğe bağlı)",
+   "proxy.pass": "Parola",
+   "proxy.found": "Sistem proxy’si: {p}",
+   "proxy.none": "Sistemde proxy tanımlı değil — doğrudan bağlanılıyor.",
+   "proxy.offHint": "Her şey doğrudan bağlanır; sistem proxy’si kullanılmaz.",
+   "proxy.saved": "Kaydedildi — yeni bağlantılar için geçerli",
+   "st.proxy": "proxy"
   }
  }
 }

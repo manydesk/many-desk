@@ -74,7 +74,7 @@ pub fn newer(remote: &str, local: &str) -> bool {
 }
 
 fn client(secs: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    crate::proxy::http(reqwest::Client::builder())
         .timeout(std::time::Duration::from_secs(secs))
         .user_agent(concat!("ManyDesk/", env!("CARGO_PKG_VERSION")))
         .build()

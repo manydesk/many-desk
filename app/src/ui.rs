@@ -68,6 +68,10 @@ pub struct App {
     turn: crate::store::TurnCfg,
     turn_urls: String,
     turn_out: DiagState,
+    /// Settings → Proxy, being edited (the port as typed)
+    proxy: crate::proxy::ProxyCfg,
+    proxy_port: String,
+    proxy_out: DiagState,
     un_pw: (String, String),
     /// a TOTP secret being set up (shown as QR until a code confirms it)
     totp_new: Option<String>,
@@ -305,6 +309,7 @@ impl App {
         }
         let stun_text = core.store.stun.join("\n");
         let turn = core.store.turn.clone();
+        let proxy = core.store.proxy.clone();
         let acl_text = core.store.acl.iter().map(|i| rv::format_id(i)).collect::<Vec<_>>().join("\n");
         // Test hook: MANYDESK_PAGE=share|settings opens that page (screenshots).
         let page = match std::env::var("MANYDESK_PAGE").as_deref() {
@@ -340,6 +345,9 @@ impl App {
             turn: turn.clone(),
             turn_urls: turn.urls.join("\n"),
             turn_out: Default::default(),
+            proxy_port: proxy.port.to_string(),
+            proxy,
+            proxy_out: Default::default(),
             un_pw: Default::default(),
             totp_new: None,
             totp_code: String::new(),
@@ -1755,28 +1763,10 @@ impl App {
             th::checkbox(ui, &mut self.turn.enabled, &t("turn.enable"));
             ui.add_space(10.0);
             // .seg: ManyDesk | Cloudflare | other TURN
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                const SEG: [(&str, &str); 3] = [("manydesk", "turn.md"), ("cloudflare", "turn.cf"), ("manual", "turn.manual")];
-                for (i, (val, key)) in SEG.into_iter().enumerate() {
-                    let on = self.turn.provider == val || (val == "manydesk" && self.turn.provider.is_empty());
-                    let g = ui.painter().layout_no_wrap(t(key), th::font(13.0, if on { W::Medium } else { W::Regular }), th::TEXT);
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 28.0, 32.0), Sense::click());
-                    let cr = match i {
-                        0 => CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 },
-                        _ if i == SEG.len() - 1 => CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 },
-                        _ => CornerRadius::ZERO,
-                    };
-                    ui.painter().rect(r, cr, if on { th::ACCENT_SOFT } else { th::SURFACE_2 }, Stroke::new(1.0, if on { th::ACCENT } else { th::BORDER_STRONG }), StrokeKind::Inside);
-                    ui.painter().galley(r.center() - g.size() / 2.0, g, if on { th::ACCENT } else { th::TEXT });
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() {
-                        self.turn.provider = val.into();
-                    }
-                }
-            });
+            if self.turn.provider.is_empty() {
+                self.turn.provider = "manydesk".into();
+            }
+            seg(ui, &mut self.turn.provider, &[("manydesk", "turn.md"), ("cloudflare", "turn.cf"), ("manual", "turn.manual")]);
             ui.add_space(12.0);
             if self.turn.provider == "manual" {
                 field(ui, &t("turn.urls"), |ui| {
@@ -1834,6 +1824,85 @@ impl App {
                 });
             }
         });
+    }
+
+    /// Settings → Proxy (as AnyDesk's: auto-detect, an HTTP proxy, or none).
+    fn proxy_panel(&mut self, ui: &mut Ui) {
+        th::panel(ui, |ui| {
+            th::h3(ui, &t("proxy.title"));
+            th::hint(ui, &t("proxy.hint"));
+            ui.add_space(10.0);
+            seg(ui, &mut self.proxy.mode, &[("auto", "proxy.auto"), ("manual", "proxy.manual"), ("off", "proxy.off")]);
+            ui.add_space(12.0);
+            match self.proxy.mode.as_str() {
+                "manual" => {
+                    ui.columns(2, |c| {
+                        field(&mut c[0], &t("proxy.host"), |ui| input(ui, &mut self.proxy.host, false));
+                        field(&mut c[1], &t("proxy.port"), |ui| input(ui, &mut self.proxy_port, false));
+                    });
+                    ui.columns(2, |c| {
+                        field(&mut c[0], &t("proxy.user"), |ui| input(ui, &mut self.proxy.user, false));
+                        field(&mut c[1], &t("proxy.pass"), |ui| input(ui, &mut self.proxy.pass, true));
+                    });
+                }
+                "off" => th::hint(ui, &t("proxy.offHint")),
+                _ => {
+                    let found = crate::proxy::system().map_or_else(|| t("proxy.none"), |p| tf("proxy.found", &[("p", &p.addr())]));
+                    th::hint(ui, &found);
+                }
+            }
+            ui.add_space(12.0);
+            let out = self.proxy_out.lock().unwrap().clone();
+            let testing = out.as_ref().is_some_and(|o| o.1.is_none());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if th::btn(ui, &t("btn.save"), Btn::Primary).clicked() {
+                    let c = self.edited_proxy();
+                    self.proxy = c.clone();
+                    self.proxy_port = c.port.to_string();
+                    self.core.store.proxy = c;
+                    self.core.store.save();
+                    self.core.toast(t("proxy.saved"), false);
+                }
+                if th::btn(ui, &t("btn.test"), Btn::Normal).clicked() && !testing {
+                    // with the fields as they are, saved or not
+                    let cfg = self.edited_proxy();
+                    *self.proxy_out.lock().unwrap() = Some(("…".into(), None));
+                    let slot = self.proxy_out.clone();
+                    crate::rt::spawn(async move {
+                        let r = crate::proxy::test(cfg).await;
+                        *slot.lock().unwrap() = Some(match r {
+                            Ok(s) => (s, Some(true)),
+                            Err(e) => (e, Some(false)),
+                        });
+                        bus::wake();
+                    });
+                }
+            });
+            if let Some((body, ok)) = out {
+                ui.add_space(12.0);
+                let border = match ok {
+                    Some(true) => th::mix(th::OK, th::BORDER, 0.4),
+                    Some(false) => th::mix(th::DANGER, th::BORDER, 0.4),
+                    None => th::BORDER,
+                };
+                egui::Frame::new().fill(th::SURFACE_2).stroke(Stroke::new(1.0, border)).corner_radius(6).inner_margin(12).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(body).font(th::mono(12.0, W::Regular)).color(th::TEXT)).selectable(true));
+                });
+            }
+        });
+    }
+
+    fn edited_proxy(&self) -> crate::proxy::ProxyCfg {
+        let mut c = self.proxy.clone();
+        if !matches!(c.mode.as_str(), "manual" | "off") {
+            c.mode = "auto".into();
+        }
+        c.host = c.host.trim().trim_start_matches("http://").trim_end_matches('/').to_string();
+        c.port = self.proxy_port.trim().parse().unwrap_or(0);
+        c.user = c.user.trim().to_string();
+        c
     }
 
     /// The panel's fields as a config (addresses validated like the web build).
@@ -2149,6 +2218,7 @@ impl App {
             }
         });
         self.turn_panel(ui);
+        self.proxy_panel(ui);
         th::panel(ui, |ui| {
             th::h3(ui, &t("stun.title"));
             th::hint(ui, &t("stun.hint"));
@@ -4848,6 +4918,31 @@ fn qr(ui: &mut Ui, data: &str, size: f32) {
             ui.painter().rect_filled(Rect::from_min_size(o + Vec2::new(x * cell, y * cell), Vec2::splat(cell + 0.3)), 0.0, Color32::BLACK);
         }
     }
+}
+
+/// .seg: a row of choices, one of them on (`value` holds its id).
+fn seg(ui: &mut Ui, value: &mut String, items: &[(&str, &str)]) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (i, (val, key)) in items.iter().enumerate() {
+            let on = value == val;
+            let g = ui.painter().layout_no_wrap(t(key), th::font(13.0, if on { W::Medium } else { W::Regular }), th::TEXT);
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 28.0, 32.0), Sense::click());
+            let cr = match i {
+                0 => CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 },
+                _ if i == items.len() - 1 => CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 },
+                _ => CornerRadius::ZERO,
+            };
+            ui.painter().rect(r, cr, if on { th::ACCENT_SOFT } else { th::SURFACE_2 }, Stroke::new(1.0, if on { th::ACCENT } else { th::BORDER_STRONG }), StrokeKind::Inside);
+            ui.painter().galley(r.center() - g.size() / 2.0, g, if on { th::ACCENT } else { th::TEXT });
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                *value = val.to_string();
+            }
+        }
+    });
 }
 
 /// .field: a small label above an input box.

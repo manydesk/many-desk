@@ -283,6 +283,8 @@ pub struct Stream {
     tx: mpsc::UnboundedSender<Vec<u8>>,
     rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
     pub transport: Transport,
+    /// reached through an HTTP proxy
+    pub proxied: bool,
 }
 
 impl fmt::Debug for Stream {
@@ -313,12 +315,15 @@ fn pad4(mut b: Vec<u8>) -> Vec<u8> {
 impl Stream {
     /// Connects to `url` (a TCP or TLS one) within `wait`.
     pub async fn connect(url: &str, wait: Duration) -> Result<Arc<Stream>, String> {
-        let (transport, host, _) = parse_url(url)?;
-        let addr = resolve(url).await?;
-        let tcp = tokio::time::timeout(wait, tokio::net::TcpStream::connect(addr)).await.map_err(|_| NO_ANSWER.to_string())?.map_err(|e| e.to_string())?;
+        let (transport, host, port) = parse_url(url)?;
+        if transport == Transport::Udp {
+            return Err("not a stream".into());
+        }
+        // through the proxy if there is one; IPv6 too (an IPv6-only network gets here)
+        let (tcp, proxied) = crate::proxy::connect(&host, port, wait).await.map_err(|e| if e.kind() == std::io::ErrorKind::TimedOut { NO_ANSWER.to_string() } else { e.to_string() })?;
         let _ = tcp.set_nodelay(true);
         match transport {
-            Transport::Tcp => Ok(Self::run(tcp, transport)),
+            Transport::Tcp => Ok(Self::run(tcp, transport, proxied)),
             Transport::Tls => {
                 let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
                 let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -331,13 +336,13 @@ impl Stream {
                     .await
                     .map_err(|_| NO_ANSWER.to_string())?
                     .map_err(|e| format!("TLS: {e}"))?;
-                Ok(Self::run(tls, transport))
+                Ok(Self::run(tls, transport, proxied))
             }
             Transport::Udp => Err("not a stream".into()),
         }
     }
 
-    fn run<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static>(io: S, transport: Transport) -> Arc<Stream> {
+    fn run<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static>(io: S, transport: Transport, proxied: bool) -> Arc<Stream> {
         let (mut rd, mut wr) = tokio::io::split(io);
         let (tx, mut out) = mpsc::unbounded_channel::<Vec<u8>>();
         let (inc, rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -367,7 +372,7 @@ impl Stream {
                 }
             }
         });
-        Arc::new(Stream { tx, rx: tokio::sync::Mutex::new(rx), transport })
+        Arc::new(Stream { tx, rx: tokio::sync::Mutex::new(rx), transport, proxied })
     }
 
     pub fn send(&self, b: Vec<u8>) {
@@ -512,6 +517,15 @@ impl Relay {
     /// How we reach the server.
     pub fn transport(&self) -> Transport {
         self.stream.as_ref().map_or(Transport::Udp, |s| s.transport)
+    }
+
+    /// How the server is reached, for the stats: "udp", "tcp", "tls", "tls+proxy"…
+    pub fn via(&self) -> &'static str {
+        match (self.transport(), self.stream.as_ref().is_some_and(|s| s.proxied)) {
+            (Transport::Tcp, true) => "tcp+proxy",
+            (Transport::Tls, true) => "tls+proxy",
+            (t, _) => t.name(),
+        }
     }
 
     /// The stream to the server, if it is not the session's UDP socket.

@@ -148,6 +148,8 @@ pub struct Store {
     pub stun: Vec<String>,
     pub recent: Vec<Recent>,
     pub turn: TurnCfg,
+    /// Settings → Proxy (proxy.rs)
+    pub proxy: crate::proxy::ProxyCfg,
     /// check for a newer ManyDesk on startup (and offer to install it)
     pub autoupdate: bool,
     /// phones: a finger moves the pointer like a touchpad (off: it works where it touches)
@@ -211,6 +213,7 @@ impl Default for Store {
             stun: DEFAULT_STUN.iter().map(|s| s.to_string()).collect(),
             recent: Vec::new(),
             turn: TurnCfg { enabled: true, provider: "manydesk".into(), ..Default::default() },
+            proxy: Default::default(),
             autoupdate: true,
             touchpad: true,
             lan_visible: true,
@@ -332,6 +335,7 @@ impl Store {
             s.save();
         }
         crate::ident::init(&s.identity);
+        crate::proxy::set(&s.proxy);
         if s.stun.is_empty() {
             s.stun = Store::default().stun;
         }
@@ -347,6 +351,7 @@ impl Store {
     }
 
     pub fn save(&self) {
+        crate::proxy::set(&self.proxy);
         // the sign-in-screen copy (SYSTEM) only reads the owner's settings
         if crate::signin() {
             return;
