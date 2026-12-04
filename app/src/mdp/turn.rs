@@ -14,6 +14,7 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -485,7 +486,9 @@ impl Relay {
     /// Allocates over a TCP or TLS connection of its own to `server.url`.
     pub async fn allocate_stream(server: &Server) -> Result<Relay, String> {
         let st = Stream::connect(&server.url, STREAM_WAIT).await?;
-        let addr = resolve(&server.url).await?;
+        // (only a UDP relay compares packets' sender with it; on an IPv6-only network the
+        // stream got there over IPv6 and there is no IPv4 address to find)
+        let addr = resolve(&server.url).await.unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
         Self::allocate_on(&Io::Stream(&st), addr, Some(st.clone()), server).await
     }
 
@@ -548,9 +551,12 @@ impl Relay {
     /// (`url`, then `more`, 2 s each): it shares the session's socket, the best path. After
     /// 1 s of UDP silence the TCP/TLS addresses (`streams`) start too, one after another —
     /// a network that lets no UDP out still reaches TLS on 443 — and the first relay
-    /// wins. Only silence moves on; an answer that refuses (credentials, 437) is the
+    /// wins (UDP still gets its first 2 s if TCP/TLS answered sooner). Only silence moves on; an answer that refuses (credentials, 437) is the
     /// result. Returns the address used; Err("") when none answered at all.
-    pub async fn allocate_any(sock: &UdpSocket, server: &Server) -> Result<(String, Relay), String> {
+    /// `new_port_on_437`: a UDP answer 437 (this port still has an allocation there) ends
+    /// it at once, so the caller can try again from another port instead of settling for
+    /// TCP/TLS.
+    pub async fn allocate_any(sock: &UdpSocket, server: &Server, new_port_on_437: bool) -> Result<(String, Relay), String> {
         let udp = async {
             for url in std::iter::once(&server.url).chain(&server.more).filter(|u| !u.is_empty()) {
                 let one = Server { url: url.clone(), more: vec![], streams: vec![], ..server.clone() };
@@ -578,6 +584,7 @@ impl Relay {
             }
             Err(String::new())
         };
+        let t0 = std::time::Instant::now();
         tokio::pin!(udp, streams);
         // the first relay wins; one side's failure waits for the other's answer
         let (mut udp_done, mut streams_done) = (None, None);
@@ -585,10 +592,28 @@ impl Relay {
             tokio::select! {
                 r = &mut udp, if udp_done.is_none() => match r {
                     Ok(x) => return Ok(x),
+                    Err(e) if new_port_on_437 && e.ends_with(" 437") => return Err(e),
                     Err(e) => udp_done = Some(e),
                 },
                 r = &mut streams, if streams_done.is_none() => match r {
-                    Ok(x) => return Ok(x),
+                    Ok(x) if udp_done.is_some() => return Ok(x),
+                    Ok(x) => {
+                        // UDP is still on its first address: it gets the rest of its time,
+                        // since QUIC over a stream stalls on every loss (a network without
+                        // UDP pays at most a second for this)
+                        let left = UDP_WAIT.saturating_sub(t0.elapsed());
+                        match tokio::time::timeout(left, &mut udp).await {
+                            Ok(Ok(u)) => {
+                                x.1.release(sock).await;
+                                return Ok(u);
+                            }
+                            Ok(Err(e)) if new_port_on_437 && e.ends_with(" 437") => {
+                                x.1.release(sock).await;
+                                return Err(e);
+                            }
+                            _ => return Ok(x),
+                        }
+                    }
                     Err(e) => streams_done = Some(e),
                 },
             }
@@ -678,16 +703,17 @@ impl Relay {
     pub fn unwrap(b: &[u8]) -> Option<(SocketAddr, std::ops::Range<usize>)> {
         unwrap(b, None)
     }
-
-    /// Refresh/ChannelBind requests built with the current nonce (answers are read by
-    /// RelaySocket; a stale nonce is picked up from the 438 answer).
-    fn keepalive(&self, peer: SocketAddr) -> Vec<Vec<u8>> {
+    /// A Refresh and a ChannelBind for `peer` with the current nonce (answers are read by
+    /// RelaySocket; a stale nonce is picked up from the 438 answer). Also returns the
+    /// ChannelBind's transaction, to know when the channel is in place.
+    fn keepalive(&self, peer: SocketAddr) -> (Vec<Vec<u8>>, [u8; 12]) {
         let a = self.auth.lock().unwrap().clone();
         let mut r = Msg::new(REFRESH, &rand::random());
         r.attr(A_LIFETIME, &600u32.to_be_bytes());
-        let mut b = Msg::new(CHANNEL_BIND, &rand::random());
+        let txid: [u8; 12] = rand::random();
+        let mut b = Msg::new(CHANNEL_BIND, &txid);
         b.attr(A_CHANNEL_NUMBER, &[(CHANNEL >> 8) as u8, CHANNEL as u8, 0, 0]).addr(A_PEER, peer);
-        vec![r.auth(&a), b.auth(&a)]
+        (vec![r.auth(&a), b.auth(&a)], txid)
     }
 
     /// Gives the allocation back (a Refresh with lifetime 0), when it is not used.
@@ -707,31 +733,125 @@ impl Relay {
         r.auth(&a)
     }
 
-    /// An answer from the server: remember a new nonce (438) so the next keepalive works.
-    fn on_answer(&self, b: &[u8]) -> bool {
-        let Some(p) = parse(b) else { return false };
+    /// An answer from the server (not peer data).
+    fn on_answer(&self, b: &[u8]) -> Answer {
+        let Some(p) = parse(b) else { return Answer::Other };
+        if p.kind == CHANNEL_BIND | SUCCESS {
+            return Answer::Bound(p.txid);
+        }
         if p.kind & 0x0110 == ERROR && p.error() == Some(438) {
             if let Some(n) = p.get(A_NONCE) {
                 self.auth.lock().unwrap().nonce = n.to_vec();
-                return true;
+                return Answer::StaleNonce;
             }
         }
-        false
+        Answer::Other
     }
+}
+
+enum Answer {
+    /// a ChannelBind went through (its transaction)
+    Bound([u8; 12]),
+    /// the nonce changed: send the keepalive again with the new one
+    StaleNonce,
+    Other,
 }
 
 // ---- QUIC over the relay ----
 
-/// QUIC's socket when the path goes through our TURN allocation: datagrams to the peer
-/// become ChannelData to the server, ChannelData from the server comes out as datagrams
-/// from the peer. Anything else is passed through unchanged.
+/// QUIC's socket when this end has a TURN allocation. The viewer uses it for the path it
+/// chose through its own relay; the host from the start, because the viewer chooses: its
+/// packets may come straight from it, through the host's relay, or from the viewer's relay
+/// — each answered the way it came (whatever came through the relay goes back through it,
+/// as ChannelData once the channel is bound, as Send indications until then). Until the
+/// connection is up, hole punches are still answered here (an ack can get lost). Once the
+/// host sees which way the viewer went, an allocation not used is given back.
 pub struct RelaySocket {
     io: Arc<UdpSocket>,
     relay: Arc<Relay>,
-    peer: SocketAddr,
+    /// the peer on our channel, once the server confirmed it
+    channel: Mutex<Option<SocketAddr>>,
+    /// a ChannelBind on its way: its transaction and peer
+    binding: Mutex<Option<([u8; 12], SocketAddr)>>,
+    /// addresses heard from, and whether their last QUIC packet came through the relay
+    ways: Mutex<Vec<(SocketAddr, bool)>>,
+    /// the allocation was given back: everything goes straight
+    released: AtomicBool,
+    /// hole punches of this session are answered (until the connection is up)
+    punch: Mutex<Option<[u8; 16]>>,
 }
 
 impl RelaySocket {
+    /// The viewer's path through its own relay to `peer` (the channel already bound).
+    pub fn new(io: UdpSocket, relay: Relay, peer: SocketAddr) -> Arc<RelaySocket> {
+        Self::start(io, relay, Some(peer), None)
+    }
+
+    /// The host's: any way in, hole punches with `token` answered.
+    pub fn serve(io: UdpSocket, relay: Relay, token: [u8; 16]) -> Arc<RelaySocket> {
+        Self::start(io, relay, None, Some(token))
+    }
+
+    fn start(io: UdpSocket, relay: Relay, peer: Option<SocketAddr>, punch: Option<[u8; 16]>) -> Arc<RelaySocket> {
+        let s = Arc::new(RelaySocket {
+            io: Arc::new(io),
+            relay: Arc::new(relay),
+            channel: Mutex::new(peer),
+            binding: Mutex::new(None),
+            ways: Mutex::new(peer.map(|p| vec![(p, true)]).unwrap_or_default()),
+            released: AtomicBool::new(false),
+            punch: Mutex::new(punch),
+        });
+        // Allocation, permission and channel last 10 / 5 / 10 minutes: renew every 4.
+        let weak = Arc::downgrade(&s);
+        crate::rt::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(240)).await;
+                let Some(s) = weak.upgrade() else { break };
+                if s.released.load(Ordering::Relaxed) {
+                    break;
+                }
+                s.renew();
+            }
+        });
+        s
+    }
+
+    /// Refresh, and ChannelBind for the peer on (or on its way to) our channel.
+    fn renew(&self) {
+        let peer = *self.channel.lock().unwrap();
+        let Some(peer) = peer.or_else(|| self.binding.lock().unwrap().map(|b| b.1)) else { return };
+        let (msgs, txid) = self.relay.keepalive(peer);
+        if self.channel.lock().unwrap().is_none() {
+            *self.binding.lock().unwrap() = Some((txid, peer));
+        }
+        for m in msgs {
+            let _ = self.to_server(m);
+        }
+    }
+
+    /// Whether what goes to `addr` goes through the relay (its last packet came that way).
+    pub fn through_relay(&self, addr: SocketAddr) -> bool {
+        !self.released.load(Ordering::Relaxed) && self.ways.lock().unwrap().contains(&(addr, true))
+    }
+
+    /// Host, once connected: the viewer came through our relay (a channel for it, cheaper
+    /// than Send indications), or another way (the allocation is given back).
+    pub fn settle(&self, peer: SocketAddr) {
+        *self.punch.lock().unwrap() = None;
+        if self.through_relay(peer) {
+            *self.binding.lock().unwrap() = Some(([0; 12], peer));
+            self.renew();
+        } else if !self.released.swap(true, Ordering::SeqCst) {
+            let _ = self.to_server(self.relay.release_msg());
+        }
+    }
+
+    /// How the relay is reached ("udp", "tls+proxy", …).
+    pub fn via(&self) -> &'static str {
+        self.relay.via()
+    }
+
     /// Sends a request or ChannelData to the server, however it is reached.
     fn to_server(&self, b: Vec<u8>) -> io::Result<()> {
         match &self.relay.stream {
@@ -742,47 +862,84 @@ impl RelaySocket {
             None => self.io.try_send_to(&b, self.relay.server).map(|_| ()),
         }
     }
+
+    fn send_one(&self, dest: SocketAddr, data: &[u8]) -> io::Result<()> {
+        if !self.through_relay(dest) {
+            return self.io.try_send_to(data, dest).map(|_| ());
+        }
+        if *self.channel.lock().unwrap() == Some(dest) {
+            let mut b = Vec::with_capacity(data.len() + 7);
+            b.extend_from_slice(&CHANNEL.to_be_bytes());
+            b.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            b.extend_from_slice(data);
+            return self.to_server(b);
+        }
+        self.to_server(self.relay.wrap(dest, data))
+    }
+
+    /// A packet from the server that is not peer data.
+    fn server_answer(&self, b: &[u8]) {
+        match self.relay.on_answer(b) {
+            Answer::Bound(txid) => {
+                let mut binding = self.binding.lock().unwrap();
+                if let Some((t, peer)) = *binding {
+                    if t == txid {
+                        *self.channel.lock().unwrap() = Some(peer);
+                        *binding = None;
+                    }
+                }
+            }
+            Answer::StaleNonce => self.renew(),
+            Answer::Other => {}
+        }
+    }
+
+    /// Unwraps a packet from the server: (peer, payload range), or None for an answer.
+    fn unwrap_server(&self, b: &[u8]) -> Option<(SocketAddr, std::ops::Range<usize>)> {
+        let peer = (*self.channel.lock().unwrap()).or_else(|| self.binding.lock().unwrap().map(|b| b.1));
+        let r = unwrap(b, peer);
+        if r.is_none() {
+            self.server_answer(b);
+        }
+        r
+    }
+
+    /// A packet from `from` (`relayed`: through our relay): Some(len) for QUIC; hole
+    /// punches are answered (the way they came) and kept away from QUIC.
+    fn arrived(&self, from: SocketAddr, relayed: bool, b: &[u8]) -> bool {
+        if super::net::is_mdp(b) {
+            let token = *self.punch.lock().unwrap();
+            if let Some(ack) = token.and_then(|t| super::net::answer(b, &t)) {
+                if relayed {
+                    let _ = self.to_server(self.relay.wrap(from, &ack));
+                } else {
+                    let _ = self.io.try_send_to(&ack, from);
+                }
+            }
+            return false;
+        }
+        let mut ways = self.ways.lock().unwrap();
+        if let Some(w) = ways.iter_mut().find(|w| w.0 == from) {
+            w.1 = relayed;
+        } else if ways.len() < 64 {
+            ways.push((from, relayed));
+        }
+        true
+    }
 }
 
 impl fmt::Debug for RelaySocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "RelaySocket({:?} → {})", self.relay, self.peer)
-    }
-}
-
-impl RelaySocket {
-    pub fn new(io: UdpSocket, relay: Relay, peer: SocketAddr) -> Arc<RelaySocket> {
-        let s = Arc::new(RelaySocket { io: Arc::new(io), relay: Arc::new(relay), peer });
-        // Allocation, permission and channel last 10 / 5 / 10 minutes: renew every 4.
-        let weak = Arc::downgrade(&s);
-        crate::rt::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(240)).await;
-                let Some(s) = weak.upgrade() else { break };
-                for m in s.relay.keepalive(s.peer) {
-                    let _ = s.to_server(m);
-                }
-            }
-        });
-        s
-    }
-
-    fn send_one(&self, dest: SocketAddr, data: &[u8]) -> io::Result<()> {
-        if dest != self.peer {
-            return self.io.try_send_to(data, dest).map(|_| ());
-        }
-        let mut b = Vec::with_capacity(data.len() + 7);
-        b.extend_from_slice(&CHANNEL.to_be_bytes());
-        b.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        b.extend_from_slice(data);
-        self.to_server(b)
+        write!(f, "RelaySocket({:?})", self.relay)
     }
 }
 
 impl Drop for RelaySocket {
     fn drop(&mut self) {
         // Free the allocation right away instead of letting it time out.
-        let _ = self.to_server(self.relay.release_msg());
+        if !self.released.load(Ordering::Relaxed) {
+            let _ = self.to_server(self.relay.release_msg());
+        }
     }
 }
 
@@ -791,10 +948,8 @@ struct Poller(Arc<RelaySocket>);
 
 impl UdpPoller for Poller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        // (a stream takes everything: its queue goes out as the connection allows)
-        if self.0.relay.stream.is_some() {
-            return Poll::Ready(Ok(()));
-        }
+        // (a stream takes everything: its queue goes out as the connection allows; the
+        // UDP socket is still there for direct paths)
         self.0.io.poll_send_ready(cx)
     }
 }
@@ -817,8 +972,12 @@ impl AsyncUdpSocket for RelaySocket {
     }
 
     fn poll_recv(&self, cx: &mut Context, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> Poll<io::Result<usize>> {
+        // a relay reached over TCP/TLS: its frames first, then the UDP socket (direct paths)
         if let Some(st) = &self.relay.stream {
-            return self.poll_recv_stream(st, cx, bufs, meta);
+            match self.poll_recv_stream(st, cx, bufs, meta) {
+                Poll::Pending => {}
+                done => return done,
+            }
         }
         loop {
             let mut rb = ReadBuf::new(&mut bufs[0]);
@@ -828,26 +987,21 @@ impl AsyncUdpSocket for RelaySocket {
                 Poll::Pending => return Poll::Pending,
             };
             let n = rb.filled().len();
-            let (addr, len) = if from == self.relay.server {
-                match unwrap(&bufs[0][..n], Some(self.peer)) {
+            let (addr, len, relayed) = if from == self.relay.server && self.relay.stream.is_none() {
+                match self.unwrap_server(&bufs[0][..n]) {
                     Some((peer, r)) => {
                         let len = r.len();
                         bufs[0].copy_within(r, 0);
-                        (peer, len)
+                        (peer, len, true)
                     }
-                    None => {
-                        // A keepalive answer; on a stale nonce, renew at once.
-                        if self.relay.on_answer(&bufs[0][..n]) {
-                            for m in self.relay.keepalive(self.peer) {
-                                let _ = self.io.try_send_to(&m, self.relay.server);
-                            }
-                        }
-                        continue;
-                    }
+                    None => continue,
                 }
             } else {
-                (from, n)
+                (from, n, false)
             };
+            if !self.arrived(addr, relayed, &bufs[0][..len]) {
+                continue;
+            }
             meta[0] = RecvMeta { addr, len, stride: len, ecn: None, dst_ip: None };
             return Poll::Ready(Ok(1));
         }
@@ -859,7 +1013,7 @@ impl AsyncUdpSocket for RelaySocket {
 }
 
 impl RelaySocket {
-    /// poll_recv when the server is reached over a stream: its frames, unwrapped.
+    /// From the stream to the server (a relay over TCP/TLS): peer data, unwrapped.
     fn poll_recv_stream(&self, st: &Stream, cx: &mut Context, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> Poll<io::Result<usize>> {
         let Ok(mut rx) = st.rx.try_lock() else {
             cx.waker().wake_by_ref();
@@ -868,24 +1022,18 @@ impl RelaySocket {
         loop {
             let f = match rx.poll_recv(cx) {
                 Poll::Ready(Some(f)) => f,
+                Poll::Ready(None) if self.released.load(Ordering::Relaxed) => return Poll::Pending,
                 Poll::Ready(None) => return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "TURN connection closed"))),
                 Poll::Pending => return Poll::Pending,
             };
-            match unwrap(&f, Some(self.peer)) {
-                Some((peer, r)) => {
-                    let len = r.len().min(bufs[0].len());
-                    bufs[0][..len].copy_from_slice(&f[r.start..r.start + len]);
-                    meta[0] = RecvMeta { addr: peer, len, stride: len, ecn: None, dst_ip: None };
-                    return Poll::Ready(Ok(1));
-                }
-                None => {
-                    if self.relay.on_answer(&f) {
-                        for m in self.relay.keepalive(self.peer) {
-                            let _ = self.to_server(m);
-                        }
-                    }
-                }
+            let Some((peer, r)) = self.unwrap_server(&f) else { continue };
+            let len = r.len().min(bufs[0].len());
+            if !self.arrived(peer, true, &f[r.start..r.start + len]) {
+                continue;
             }
+            bufs[0][..len].copy_from_slice(&f[r.start..r.start + len]);
+            meta[0] = RecvMeta { addr: peer, len, stride: len, ecn: None, dst_ip: None };
+            return Poll::Ready(Ok(1));
         }
     }
 }
@@ -928,7 +1076,7 @@ mod tests {
         rt.block_on(async {
             let server = crate::turncfg::server(crate::store::Store::default().turn).await.unwrap().unwrap();
             let sock = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-            let (_, a) = Relay::allocate_any(&sock, &server).await.unwrap();
+            let (_, a) = Relay::allocate_any(&sock, &server, false).await.unwrap();
             let tls = server.streams.iter().find(|u| u.contains(":443")).unwrap().clone();
             let b = Relay::allocate_stream(&Server { url: tls, more: vec![], streams: vec![], ..server.clone() }).await.unwrap();
             let ab = a.permit(&sock, &[b.relayed]).await;

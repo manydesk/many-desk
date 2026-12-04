@@ -1110,7 +1110,7 @@ impl Core {
             reg.lock().unwrap().insert(sid, s.clone());
             let sas = rv::security_code(&peer.fp, s.fingerprint());
             s.connect(peer);
-            let answer = rv::encode_code(&json!({ "v": 1, "t": "answer", "mdp": { "cands": prep["cands"], "fp": prep["fp"], "token": "" } }));
+            let answer = rv::encode_code(&json!({ "v": 1, "t": "answer", "mdp": { "cands": prep["cands"], "fp": prep["fp"], "token": "", "relay": prep["relay"] } }));
             let mut obj = json!({ "t": "answer", "code": answer, "ts": rv::now_ms() });
             obj["ts"] = json!(rv::now_ms());
             rv.publish(&reply, &rv::seal(&hs_key, &obj)).await;
