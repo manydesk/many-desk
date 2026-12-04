@@ -110,6 +110,8 @@ pub struct Quality {
     /// up the path does not count as a slow link
     no_frames: u32,
     restart_grace: u32,
+    /// frames have flowed (the stream's start gets the same grace as a restart)
+    streaming: bool,
     /// The picture keeps moving (a video, a game): under a cap it keeps its frame rate and
     /// gives up pixels instead — a video at 5 fps is a slide show, while text stays
     /// readable at a lower size only while it moves. Ticks of motion and of stillness in a
@@ -125,6 +127,9 @@ pub struct Quality {
 }
 
 const CAP_WAIT: u32 = 3;
+/// Ticks (of ~2 s) after the picture starts, or comes back after a gap, in which a backed
+/// up path is not read as a slow link.
+const SETTLE_TICKS: u32 = 3;
 /// Calm ticks with the cap unused before it is tried a step higher anyway: a choke reads
 /// the link low, and a screen that barely moves never fills the cap to prove it wrong.
 const CAP_IDLE: u32 = 5;
@@ -168,7 +173,7 @@ const CALM_MAX: Duration = Duration::from_secs(60);
 
 impl Quality {
     pub fn new() -> Self {
-        Quality { mode: Mode::Auto, level: START, view: None, bad: 0, good: 0, calm_until: None, calm: CALM, last_up: None, cpu_fps: CPU_FPS[0], cpu_scale: 1.0, link: None, link_used: None, cpu_bad: 0, cpu_good: 0, prev: None, applied: None, cap: None, cap_good: 0, carried: Default::default(), cap_wait: CAP_WAIT, since_raise: u32::MAX, cap_steps: 0.0, cap_grow_at: 0.0, cap_bad: 0, cap_idle: 0, choked_at: 0.0, since_cut: u32::MAX, no_frames: 0, restart_grace: 0, moving: false, motion_ticks: 0, still_ticks: 0, size: (0, 0), size_grace: 0 }
+        Quality { mode: Mode::Auto, level: START, view: None, bad: 0, good: 0, calm_until: None, calm: CALM, last_up: None, cpu_fps: CPU_FPS[0], cpu_scale: 1.0, link: None, link_used: None, cpu_bad: 0, cpu_good: 0, prev: None, applied: None, cap: None, cap_good: 0, carried: Default::default(), cap_wait: CAP_WAIT, since_raise: u32::MAX, cap_steps: 0.0, cap_grow_at: 0.0, cap_bad: 0, cap_idle: 0, choked_at: 0.0, since_cut: u32::MAX, no_frames: 0, restart_grace: 0, streaming: false, moving: false, motion_ticks: 0, still_ticks: 0, size: (0, 0), size_grace: 0 }
     }
 
     pub fn set_mode(&mut self, m: Mode) {
@@ -273,13 +278,18 @@ impl Quality {
         // The picture comes back after a gap (a Mac's display slept or locked, and capture
         // restarted): its first keyframe, at full size, backs the path up for a moment. That
         // is not a slow link; read as one it cut a 15 Mbit/s relay to 0.9 Mbit/s and 10 fps.
+        // The same at the start: the first keyframes meet a path still coming up (QUIC's
+        // window, a relay, the viewer's decoder starting). A phone on a mobile network
+        // through TURN carried 0.9 Mbit/s in those seconds and 13 Mbit/s a few later; read
+        // as the link, it capped the picture at 0.5 Mbit/s for the whole session.
         let sent = frames.saturating_sub(prev.map(|p| p.0).unwrap_or(frames));
         if sent == 0 {
             self.no_frames += 1;
         } else {
-            if self.no_frames >= 2 {
-                self.restart_grace = 3;
+            if self.no_frames >= 2 || !self.streaming {
+                self.restart_grace = SETTLE_TICKS;
             }
+            self.streaming = true;
             self.no_frames = 0;
         }
         if self.restart_grace > 0 {
@@ -509,6 +519,35 @@ mod tests {
         json!({ "framesEncoded": frames, "qualityLimitationReason": reason })
     }
 
+    /// Past the stream's first seconds (whose backed-up path is not a slow link).
+    fn settled(q: &mut Quality) {
+        for f in 1..=SETTLE_TICKS as u64 + 1 {
+            q.tick(&stats(f, "bandwidth"), 0.0, 0.0, 0.0);
+        }
+    }
+
+    #[test]
+    fn the_first_seconds_set_no_cap() {
+        // a phone through TURN on a mobile network: 0.9 Mbit/s while the stream starts
+        let mut q = Quality::new();
+        q.set_view(1920.0, 1080.0);
+        q.params((1920, 1080));
+        q.tick(&stats(0, "none"), 0.0, 0.0, 0.0);
+        let mut frames = 0;
+        for _ in 0..SETTLE_TICKS {
+            frames += 20;
+            q.tick(&stats(frames, "bandwidth"), 80.0, 3e5, 9e5);
+        }
+        assert!(q.cap.is_none(), "the start set a cap: {:?}", q.cap);
+        // then it carries 13 Mbit/s and still chokes now and then at 30: a cap near that
+        for _ in 0..2 {
+            frames += 60;
+            q.tick(&stats(frames, "bandwidth"), 80.0, 3e5, 1.3e7);
+        }
+        let cap = q.cap.expect("a cap once the link stays limited");
+        assert!(cap >= 1e7, "cut to the start's throughput: {cap}");
+    }
+
     #[test]
     fn lone_hiccups_keep_the_level() {
         let mut q = Quality::new();
@@ -598,6 +637,7 @@ mod tests {
         q.set_view(1920.0, 1080.0);
         let (_, _, start) = q.params((1920, 1080)).unwrap();
         assert!(start > 3_000_000);
+        settled(&mut q);
         q.tick(&stats(30, "none"), 80.0, 1e5, 3e6);
         q.carried.clear();
         // the viewer reports 1 Mbit/s arriving while the encoder asks for 4+: one limited
@@ -627,6 +667,7 @@ mod tests {
         let mut q = Quality::new();
         q.set_view(1920.0, 1080.0);
         q.params((1920, 1080));
+        settled(&mut q);
         q.tick(&stats(30, "none"), 400.0, 1e4, 0.0);
         q.tick(&stats(35, "bandwidth"), 400.0, 1e4, 1e5);
         q.tick(&stats(40, "bandwidth"), 400.0, 1e4, 1e5);
@@ -652,6 +693,7 @@ mod tests {
         let mut q = Quality::new();
         q.set_view(1675.0, 1088.0);
         q.params((1675, 1088));
+        settled(&mut q);
         q.tick(&stats(30, "none"), 80.0, 3e4, 0.0);
         // a choke that read the link low (580 kbit/s on a 1 Mbit/s link)
         q.tick(&stats(40, "bandwidth"), 80.0, 3e4, 5.8e5);
@@ -678,7 +720,8 @@ mod tests {
         let mut frames = 0;
         for _ in 0..3 {
             frames += 40;
-            q.tick(&moving(frames, 30.0, "bandwidth"), 40.0, 1e4, 1e6);
+            settled(&mut q);
+        q.tick(&moving(frames, 30.0, "bandwidth"), 40.0, 1e4, 1e6);
         }
         let (scale, fps, _) = q.params((1920, 1080)).unwrap_or(q.applied.unwrap());
         assert!(q.cap.is_some());

@@ -173,6 +173,20 @@ pub async fn punch(sock: &UdpSocket, peer: &Them<'_>, token: &[u8; 16], host: bo
     let own_stream = relay.is_some_and(|r| r.stream().is_some()) && !peer.older;
     let mut next_send = Instant::now();
     let mut buf = [0u8; 1500];
+    // MANYDESK_DEBUG: every address a punch came from, and the way (to tell a path that
+    // never answered from one that answered too late)
+    let debug = std::env::var_os("MANYDESK_DEBUG").is_some();
+    let started = Instant::now();
+    let mut heard: Vec<(SocketAddr, bool, u8, u32)> = vec![];
+    let report = |heard: &[(SocketAddr, bool, u8, u32)], found: Option<(SocketAddr, bool)>| {
+        if debug {
+            let ways: Vec<String> = heard.iter().map(|(a, r, k, n)| format!("{a}{} rank {k} ×{n}", if *r { " via our relay" } else { "" })).collect();
+            eprintln!("[punch] {} after {} ms: {:?}, heard {ways:?}", if host { "host" } else { "viewer" }, started.elapsed().as_millis(), found);
+        }
+    };
+    if debug {
+        eprintln!("[punch] {} to {peers:?}, their relay {peer_relay:?}, older {}, our relay {:?} ({})", if host { "host" } else { "viewer" }, peer.older, relay.map(|r| r.relayed), relay.map_or("none", |r| if r.stream().is_some() { "stream" } else { "udp" }));
+    }
     let linger = |rank: u8| match (host, rank) {
         (_, 2..) => Duration::from_millis(1500), // worse paths wait for a better one
         (true, _) => Duration::from_millis(600),
@@ -182,9 +196,11 @@ pub async fn punch(sock: &UdpSocket, peer: &Them<'_>, token: &[u8; 16], host: bo
         let now = Instant::now();
         if let Some((a, relayed, rank, at)) = found {
             if now.duration_since(at) >= linger(rank) {
+                report(&heard, Some((a, relayed)));
                 return Some((a, relayed));
             }
         } else if now >= deadline {
+            report(&heard, None);
             return None;
         }
         if now >= next_send {
@@ -251,6 +267,15 @@ pub async fn punch(sock: &UdpSocket, peer: &Them<'_>, token: &[u8; 16], host: bo
             }
         }
         let r = rank(from, relayed, peer_relay, own_stream);
+        if debug {
+            match heard.iter_mut().find(|(a, w, _, _)| *a == from && *w == relayed) {
+                Some(h) => h.3 += 1,
+                None => {
+                    eprintln!("[punch] heard {from}{} rank {r} at {} ms", if relayed { " via our relay" } else { "" }, started.elapsed().as_millis());
+                    heard.push((from, relayed, r, 1));
+                }
+            }
+        }
         let better = match found {
             None => true,
             Some((_, _, best, _)) => r < best,
