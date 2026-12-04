@@ -15,6 +15,7 @@ mod keys;
 mod mdp;
 mod media;
 mod perf;
+mod proxy;
 mod platform;
 mod quality;
 mod rendezvous;

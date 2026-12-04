@@ -321,7 +321,7 @@ impl Rendezvous {
     async fn run_relay(self: Arc<Self>, ep: Arc<Endpoint>) {
         let mut backoff = 1u64;
         loop {
-            if let Ok((ws, _)) = tokio_tungstenite::connect_async(ep.url.as_str()).await {
+            if let Some(ws) = ws_connect(ep.url.as_str()).await {
                 backoff = 1;
                 let (mut sink, mut stream) = ws.split();
                 let (tx, mut rx) = unbounded_channel::<Message>();
@@ -393,7 +393,7 @@ impl Rendezvous {
                 Err(_) => return,
             };
             req.headers_mut().insert("Sec-WebSocket-Protocol", "mqtt".parse().unwrap());
-            if let Ok((ws, _)) = tokio_tungstenite::connect_async(req).await {
+            if let Some(ws) = ws_connect(req).await {
                 let (mut sink, mut stream) = ws.split();
                 let _ = sink.send(Message::binary(mqtt_connect(&format!("md{}", rand_hex(8))))).await;
                 let (tx, mut rx) = unbounded_channel::<Message>();
@@ -572,10 +572,23 @@ fn mqtt_parse_publish(ptype: u8, body: &[u8]) -> Option<(String, Vec<u8>)> {
     Some((topic, body.get(start..)?.to_vec()))
 }
 
+/// A WebSocket to `req`, the TCP connection made as all of ManyDesk's are (proxy.rs:
+/// through the proxy if there is one, IPv6 too).
+async fn ws_connect<R: IntoClientRequest + Unpin>(req: R) -> Option<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
+    let req = req.into_client_request().ok()?;
+    let uri = req.uri();
+    let host = uri.host()?.to_string();
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("ws") { 80 } else { 443 });
+    let (tcp, _) = crate::proxy::connect(&host, port, Duration::from_secs(10)).await.ok()?;
+    let _ = tcp.set_nodelay(true);
+    let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::client_async_tls(req, tcp)).await.ok()?.ok()?;
+    Some(ws)
+}
+
 // Relays reject events whose timestamp is far from their clock, and a computer's clock
 // can be off by many minutes: take time from the network (Cloudflare trace, else Date).
 async fn sync_clock() -> Option<i64> {
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().ok()?;
+    let client = crate::proxy::http(reqwest::Client::builder()).timeout(Duration::from_secs(5)).build().ok()?;
     let t0 = now_ms();
     if let Ok(res) = client.get("https://cloudflare.com/cdn-cgi/trace").send().await {
         if let Ok(text) = res.text().await {

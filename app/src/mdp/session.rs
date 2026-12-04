@@ -538,7 +538,7 @@ async fn establish(me: Arc<Session>, peer: Peer) -> Result<(), String> {
         return Err(if relay.is_none() && me.relay_unreachable.load(Ordering::Relaxed) { "noroute-turn" } else { "noroute" }.into());
     };
     if let Some(r) = relay.as_ref().filter(|_| relayed) {
-        *me.relay_via.lock().unwrap() = r.transport().name();
+        *me.relay_via.lock().unwrap() = r.via();
     }
     *me.path.lock().unwrap() = Some(path);
     me.relayed.store(relayed, Ordering::Relaxed);

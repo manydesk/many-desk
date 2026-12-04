@@ -50,7 +50,7 @@ pub async fn cloudflare(key_id: &str, token: &str) -> Result<CfCreds, (String, u
     if !valid || token.trim().is_empty() {
         return Err(("cf.badInput".into(), 0));
     }
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().map_err(|_| ("cf.net".to_string(), 0))?;
+    let client = crate::proxy::http(reqwest::Client::builder()).timeout(Duration::from_secs(10)).build().map_err(|_| ("cf.net".to_string(), 0))?;
     let url = format!("https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers");
     let res = client.post(url).bearer_auth(token.trim()).json(&json!({ "ttl": 86400 })).send().await.map_err(|_| ("cf.net".to_string(), 0))?;
     let status = res.status().as_u16();
@@ -68,7 +68,7 @@ pub async fn cloudflare(key_id: &str, token: &str) -> Result<CfCreds, (String, u
 
 /// Fresh credentials from the ManyDesk relay (24 h). Errors are i18n keys ("md.net", …).
 pub async fn manydesk() -> Result<CfCreds, (String, u16)> {
-    let client = reqwest::Client::builder()
+    let client = crate::proxy::http(reqwest::Client::builder())
         .timeout(Duration::from_secs(10))
         .user_agent(concat!("ManyDesk/", env!("CARGO_PKG_VERSION")))
         .build()
