@@ -112,36 +112,76 @@ fn packet(kind: u8, token: &[u8; 16]) -> Vec<u8> {
     p
 }
 
-/// Both sides send punches to every candidate of the other; whoever hears one answers
-/// with an ack to the address it came from (which also covers peer-reflexive addresses
-/// behind symmetric NATs). Returns the first address proven to work, and whether it goes
-/// through our TURN relay. The host keeps answering a little longer so the viewer is sure
-/// to hear back; a relayed path waits longer still in case a direct one turns up.
-pub async fn punch(
-    sock: &UdpSocket,
-    peers: &[SocketAddr],
-    token: &[u8; 16],
-    host: bool,
-    timeout: Duration,
-    relay: Option<&super::turn::Relay>,
-) -> Option<(SocketAddr, bool)> {
+/// One of our hole-punching packets (never QUIC: those start differently).
+pub fn is_mdp(b: &[u8]) -> bool {
+    b.len() == 21 && b[0..4] == MAGIC
+}
+
+/// The ack to send back when `b` is a punch for this session.
+pub fn answer(b: &[u8], token: &[u8; 16]) -> Option<Vec<u8>> {
+    (is_mdp(b) && b[4] == PUNCH && &b[5..21] == token).then(|| packet(ACK, token))
+}
+
+/// How good a working path is (lower is better). Each end sees the same physical path
+/// differently: our packets to the peer's TURN relay look direct from here, and what
+/// reaches us through our own relay looks relayed. So a path to the peer's relay address
+/// is not "direct": both ends would otherwise pick a different relay each, give their own
+/// up, and talk into allocations that no longer exist (two NATs, both ends relayed).
+/// The viewer decides the path (the host answers on any): a real direct path, the LAN
+/// first; then our own relay over UDP (what an older host also picks); then the peer's
+/// relay; our relay over TCP/TLS last (QUIC over a stream stalls on every loss). Through
+/// both relays (ours to theirs) only when nothing with one relay works: two hops, and on
+/// such a path heavy traffic has dropped the session.
+fn rank(addr: SocketAddr, relayed: bool, peer_relay: Option<SocketAddr>, own_stream: bool) -> u8 {
+    let theirs = Some(addr) == peer_relay;
+    match (relayed, theirs, own_stream) {
+        (false, false, _) if is_private(addr.ip()) => 0,
+        (false, false, _) => 1,
+        (true, false, false) => 2,
+        (false, true, _) => 3,
+        (true, false, true) => 4,
+        (true, true, false) => 5,
+        (true, true, true) => 6,
+    }
+}
+
+/// The other end, as far as hole punching goes.
+pub struct Them<'a> {
+    /// its candidates
+    pub cands: &'a [SocketAddr],
+    /// which of them is its TURN relay
+    pub relay: Option<SocketAddr>,
+    /// a version that does not say which candidate is its relay
+    pub older: bool,
+}
+
+/// Both sides send punches to every candidate of the other, directly and through our
+/// TURN relay; whoever hears one answers with an ack to the address it came from, the way
+/// it came (which also covers peer-reflexive addresses behind symmetric NATs). Returns
+/// the best address proven to work and whether it goes through our relay. A good path
+/// ends the search soon; a worse one waits a little in case a better one turns up.
+pub async fn punch(sock: &UdpSocket, peer: &Them<'_>, token: &[u8; 16], host: bool, timeout: Duration, relay: Option<&super::turn::Relay>) -> Option<(SocketAddr, bool)> {
+    let (peers, peer_relay) = (peer.cands, peer.relay);
     let deadline = Instant::now() + timeout;
     let punch = packet(PUNCH, token);
-    let ack = packet(ACK, token);
-    let mut found: Option<(SocketAddr, bool, Instant)> = None;
+    // (address, through our relay, its rank, since when it is the best)
+    let mut found: Option<(SocketAddr, bool, u8, Instant)> = None;
     // Test hook: MANYDESK_FORCE_RELAY=1 uses only the TURN path (to test it on a LAN).
     let relay_only = relay.is_some() && std::env::var_os("MANYDESK_FORCE_RELAY").is_some();
+    // (an older host takes what reaches it through our relay as its direct path, whatever
+    // carries our end: we must take the same one)
+    let own_stream = relay.is_some_and(|r| r.stream().is_some()) && !peer.older;
     let mut next_send = Instant::now();
     let mut buf = [0u8; 1500];
-    let linger = |relayed: bool| match (host, relayed) {
-        (_, true) => Duration::from_millis(1500),
-        (true, false) => Duration::from_millis(600),
-        (false, false) => Duration::from_millis(120),
+    let linger = |rank: u8| match (host, rank) {
+        (_, 2..) => Duration::from_millis(1500), // worse paths wait for a better one
+        (true, _) => Duration::from_millis(600),
+        (false, _) => Duration::from_millis(120),
     };
     loop {
         let now = Instant::now();
-        if let Some((a, relayed, at)) = found {
-            if now.duration_since(at) >= linger(relayed) {
+        if let Some((a, relayed, rank, at)) = found {
+            if now.duration_since(at) >= linger(rank) {
                 return Some((a, relayed));
             }
         } else if now >= deadline {
@@ -156,7 +196,7 @@ pub async fn punch(
                     r.send_to_peer(sock, *p, &punch).await;
                 }
             }
-            if let Some((a, relayed, _)) = found {
+            if let Some((a, relayed, _, _)) = found {
                 match (relayed, relay) {
                     (true, Some(r)) => r.send_to_peer(sock, a, &punch).await,
                     _ => {
@@ -191,36 +231,37 @@ pub async fn punch(
             None => &buf[..n],
         };
         let mut relayed = false;
-        let via_relay = frame.is_some() || relay.is_some_and(|r| r.stream().is_none() && r.server == from);
-        if let (true, Some(r)) = (via_relay, relay) {
+        let via_relay = frame.is_some() || relay.is_some_and(|r| r.server == from);
+        if via_relay {
             let Some((peer, range)) = super::turn::Relay::unwrap(b) else { continue };
             from = peer;
             b = &b[range];
             relayed = true;
-            if b.len() == 21 && b[4] == PUNCH && b[0..4] == MAGIC && &b[5..21] == token {
-                r.send_to_peer(sock, from, &ack).await;
-                // fallthrough below handles `found`
-            }
         }
-        if b.len() != 21 || b[0..4] != MAGIC || &b[5..21] != token || (relay_only && !relayed) {
+        if !is_mdp(b) || &b[5..21] != token || (relay_only && !relayed) {
             continue;
         }
-        if b[4] == PUNCH && !relayed {
-            let _ = sock.send_to(&ack, from).await;
+        // answered the way it came
+        if let Some(ack) = answer(b, token) {
+            match (relayed, relay) {
+                (true, Some(r)) => r.send_to_peer(sock, from, &ack).await,
+                _ => {
+                    let _ = sock.send_to(&ack, from).await;
+                }
+            }
         }
-        // Prefer direct over relayed, and a LAN path over a public one.
+        let r = rank(from, relayed, peer_relay, own_stream);
         let better = match found {
             None => true,
-            Some((_, true, _)) => !relayed,
-            Some((a, false, _)) => !relayed && !is_private(a.ip()) && is_private(from.ip()),
+            Some((_, _, best, _)) => r < best,
         };
         if better {
+            // a good path after a poor one restarts the clock (it ends sooner anyway)
             let since = match found {
-                Some((_, true, _)) if !relayed => Instant::now(), // a direct path restarts the clock
-                Some((_, _, at)) => at,
-                None => Instant::now(),
+                Some((_, _, best, at)) if best < 2 || r >= 2 => at,
+                _ => Instant::now(),
             };
-            found = Some((from, relayed, since));
+            found = Some((from, relayed, r, since));
         }
     }
 }
@@ -229,5 +270,41 @@ pub fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => v.is_private() || v.is_link_local() || v.is_loopback(),
         IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_peers_relay_is_not_a_direct_path() {
+        let lan: SocketAddr = "192.168.1.20:5000".parse().unwrap();
+        let public: SocketAddr = "203.0.113.9:40000".parse().unwrap();
+        let their_relay: SocketAddr = "104.30.149.139:55913".parse().unwrap();
+        let theirs = Some(their_relay);
+        // a real direct path (the LAN first), then our own relay, then theirs
+        assert!(rank(lan, false, theirs, false) < rank(public, false, theirs, false));
+        assert!(rank(public, false, theirs, false) < rank(public, true, theirs, false));
+        assert!(rank(public, true, theirs, false) < rank(their_relay, false, theirs, false));
+        // our relay over TCP/TLS only when nothing else works
+        assert!(rank(their_relay, false, theirs, false) < rank(public, true, theirs, true));
+        // through both relays last
+        assert!(rank(public, true, theirs, true) < rank(their_relay, true, theirs, false));
+        assert!(rank(their_relay, true, theirs, false) < rank(their_relay, true, theirs, true));
+        // an older peer does not say which candidate is its relay: as before
+        assert_eq!(rank(their_relay, false, None, false), rank(public, false, None, false));
+    }
+
+    #[test]
+    fn punches_are_answered_and_never_taken_for_quic() {
+        let token = [7u8; 16];
+        let p = packet(PUNCH, &token);
+        assert_eq!(answer(&p, &token), Some(packet(ACK, &token)));
+        assert_eq!(answer(&p, &[8u8; 16]), None, "another session's punch");
+        assert_eq!(answer(&packet(ACK, &token), &token), None, "an ack is not answered");
+        assert!(is_mdp(&p) && is_mdp(&packet(ACK, &token)));
+        // a QUIC long header starts with 0b11…, a short one with 0b01…: never "MDP1"
+        assert!(!is_mdp(&[0xc0; 21]) && !is_mdp(&[0x40; 21]) && !is_mdp(&[0xc0; 1200]));
     }
 }

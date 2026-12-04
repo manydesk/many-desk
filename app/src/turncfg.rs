@@ -142,7 +142,7 @@ pub async fn test(cfg: TurnCfg) -> Result<String, String> {
     let server = server(cfg).await?.ok_or("off")?;
     let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.map_err(|e| e.to_string())?;
     let t0 = std::time::Instant::now();
-    let (url, relay) = crate::mdp::turn::Relay::allocate_any(&sock, &server).await.map_err(|e| if e.is_empty() { crate::i18n::t("turn.noResp") } else { e })?;
+    let (url, relay) = crate::mdp::turn::Relay::allocate_any(&sock, &server, false).await.map_err(|e| if e.is_empty() { crate::i18n::t("turn.noResp") } else { e })?;
     Ok(format!("{}\n{} → {} ({} ms)", crate::i18n::t("turn.works"), url, relay.relayed, t0.elapsed().as_millis()))
 }
 

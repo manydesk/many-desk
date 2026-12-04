@@ -44,6 +44,9 @@ pub struct Peer {
     pub fp: String,
     #[serde(default)]
     pub token: String,
+    /// which of `cands` is its TURN relay ("" when none, or an older version)
+    #[serde(default)]
+    pub relay: String,
 }
 
 /// What a session delivers to the app besides JSON events.
@@ -501,6 +504,15 @@ fn start_video_receiver(me: Arc<Session>, conn: quinn::Connection) {
     });
 }
 
+/// An older version does not say which of its candidates is its TURN relay. It adds the
+/// relay last, and both ends get theirs from the same service: the last candidate, when it
+/// is in the same /16 as our own relayed address (no home or office network is in there).
+fn guess_relay(cands: &[String], ours: Option<SocketAddr>) -> Option<SocketAddr> {
+    let (std::net::IpAddr::V4(ours), Some(last)) = (ours?.ip(), cands.last().and_then(|c| c.parse::<SocketAddr>().ok())) else { return None };
+    let std::net::IpAddr::V4(ip) = last.ip() else { return None };
+    (ip.octets()[..2] == ours.octets()[..2]).then_some(last)
+}
+
 /// The most hole-punch candidates taken from the other side.
 const MAX_CANDS: usize = 16;
 
@@ -525,32 +537,36 @@ async fn establish(me: Arc<Session>, peer: Peer) -> Result<(), String> {
     // Short: on failure the viewer falls back to WebRTC (which can relay through TURN).
     let timeout = if me.host { Duration::from_secs(12) } else { Duration::from_secs(20) };
     let relay = me.relay.lock().unwrap().take();
+    let peer_relay = peer.relay.parse::<SocketAddr>().ok().or_else(|| guess_relay(&peer.cands, relay.as_ref().map(|r| r.relayed)));
     if let Some(r) = &relay {
         if let Err(e) = r.permit(&sock, &peers).await {
             eprintln!("[turn] permission: {e}");
         }
     }
-    let Some((path, relayed)) = net::punch(&sock, &peers, &token, me.host, timeout, relay.as_ref()).await else {
+    let Some((path, relayed)) = net::punch(&sock, &net::Them { cands: &peers, relay: peer_relay, older: peer.relay.is_empty() }, &token, me.host, timeout, relay.as_ref()).await else {
         if let Some(r) = &relay {
             r.release(&sock).await;
         }
         // this network reaches neither the peer nor the relay: say that, not "NAT"
         return Err(if relay.is_none() && me.relay_unreachable.load(Ordering::Relaxed) { "noroute-turn" } else { "noroute" }.into());
     };
-    if let Some(r) = relay.as_ref().filter(|_| relayed) {
-        *me.relay_via.lock().unwrap() = r.via();
-    }
-    *me.path.lock().unwrap() = Some(path);
-    me.relayed.store(relayed, Ordering::Relaxed);
     let runtime = Arc::new(quinn::TokioRuntime);
+    // The viewer chooses the path; the host answers on whichever it takes (see RelaySocket).
+    let mut served: Option<Arc<turn::RelaySocket>> = None;
     let socket: Arc<dyn quinn::AsyncUdpSocket> = match relay {
+        Some(r) if me.host => {
+            let s = turn::RelaySocket::serve(sock, r, token);
+            served = Some(s.clone());
+            s
+        }
         Some(r) if relayed => {
             r.bind(&sock, path).await?;
+            *me.relay_via.lock().unwrap() = r.via();
             turn::RelaySocket::new(sock, r, path)
         }
         other => {
-            // Direct path: the allocation is not needed any more. Released, so the server
-            // does not hold this port (a later socket may get it: 437 Allocation Mismatch).
+            // Direct path (or the host's relay): ours is not needed any more. Released, so
+            // the server does not hold this port (a later socket may get it: 437).
             if let Some(r) = other {
                 r.release(&sock).await;
             }
@@ -565,8 +581,25 @@ async fn establish(me: Arc<Session>, peer: Peer) -> Result<(), String> {
         let ep = quinn::Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), Some(tls::server(&me.id, &peer.fp)?), socket, runtime).map_err(err)?;
         *me.endpoint.lock().unwrap() = Some(ep.clone());
         let incoming = tokio::time::timeout(Duration::from_secs(15), ep.accept()).await.map_err(|_| "noroute")?.ok_or("closed")?;
-        incoming.await.map_err(err)?
+        let conn = incoming.await.map_err(err)?;
+        // the way the viewer came
+        let (path, relayed) = match &served {
+            Some(s) => {
+                let through = s.through_relay(conn.remote_address());
+                if through {
+                    *me.relay_via.lock().unwrap() = s.via();
+                }
+                s.settle(conn.remote_address());
+                (conn.remote_address(), through)
+            }
+            None => (conn.remote_address(), false),
+        };
+        *me.path.lock().unwrap() = Some(path);
+        me.relayed.store(relayed || Some(path) == peer_relay, Ordering::Relaxed);
+        conn
     } else {
+        *me.path.lock().unwrap() = Some(path);
+        me.relayed.store(relayed || Some(path) == peer_relay, Ordering::Relaxed);
         let mut ep = quinn::Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), None, socket, runtime).map_err(err)?;
         ep.set_default_client_config(tls::client(&me.id, &peer.fp)?);
         *me.endpoint.lock().unwrap() = Some(ep.clone());
@@ -634,6 +667,7 @@ async fn establish(me: Arc<Session>, peer: Peer) -> Result<(), String> {
         }
     });
 
+    let (path, relayed) = (me.path.lock().unwrap().unwrap_or(path), me.relayed.load(Ordering::Relaxed));
     me.emit(json!({ "e": "open", "path": path.to_string(), "lan": !relayed && net::is_private(path.ip()), "relay": relayed, "via": *me.relay_via.lock().unwrap() }));
     let watch = me.clone();
     crate::rt::spawn(async move {
@@ -659,18 +693,20 @@ impl Session {
     pub async fn prepare(host: bool, stun: Vec<String>, turn: Option<turn::Server>, events: OnEvent, media: OnMedia) -> Result<(Arc<Session>, Value), String> {
         let mut sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.map_err(err)?;
         let mut cands = net::gather(&sock, &stun).await;
-        let mut relay = None;
+        let mut relay: Option<turn::Relay> = None;
         let mut unreachable = false;
         if let Some(t) = turn {
             for attempt in 0..3 {
-                match turn::Relay::allocate_any(&sock, &t).await {
+                match turn::Relay::allocate_any(&sock, &t, attempt < 2).await {
                     Ok((url, r)) => {
                         eprintln!("[turn] relay {} via {url}", r.relayed);
                         cands.push(r.relayed);
                         relay = Some(r);
                     }
-                    // 437: the server still holds an allocation for this port (an earlier
-                    // session's socket had it, the system gave the port out again). A new port.
+                    // 437: the server still holds an allocation for this public address and
+                    // port (an earlier session's, not given back; routers and carriers' NATs
+                    // hand the same few ports out again). A new port — before this, the relay
+                    // over TLS usually won meanwhile and the session ran over TCP.
                     Err(e) if e.ends_with(" 437") && attempt < 2 => {
                         eprintln!("[turn] {e}: the port is still taken there, another one");
                         sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.map_err(err)?;
@@ -691,6 +727,7 @@ impl Session {
         let out = json!({
             "cands": cands.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
             "fp": identity.fp, "token": hex::encode(token),
+            "relay": relay.as_ref().map(|r| r.relayed.to_string()).unwrap_or_default(),
         });
         let s = Arc::new(Session {
             host,
@@ -1056,5 +1093,23 @@ impl Session {
                 tokio::time::timeout(Duration::from_millis(300), ep.wait_idle()).await.ok();
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_older_peers_relay_is_recognised() {
+        let ours: SocketAddr = "104.30.149.139:61549".parse().unwrap();
+        let c = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let with_relay = c(&["10.10.1.2:5000", "185.146.114.19:50551", "104.30.149.139:57965"]);
+        assert_eq!(guess_relay(&with_relay, Some(ours)), Some("104.30.149.139:57965".parse().unwrap()));
+        // no relay on its side: the last one is its own public address
+        assert_eq!(guess_relay(&c(&["10.10.1.2:5000", "185.146.114.19:50551"]), Some(ours)), None);
+        // no relay on ours: nothing to compare with
+        assert_eq!(guess_relay(&with_relay, None), None);
+        assert_eq!(guess_relay(&[], Some(ours)), None);
     }
 }

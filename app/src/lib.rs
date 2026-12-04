@@ -87,6 +87,11 @@ pub fn run() -> eframe::Result<()> {
     // Service control (Windows). These return before any window is created.
     #[cfg_attr(not(windows), allow(unused_variables))]
     let args: Vec<String> = std::env::args().collect();
+    // test hook: one end of a connection with no window (src/mdp/lab.rs)
+    #[cfg(feature = "test-hooks")]
+    if let Some(i) = args.iter().position(|a| a == "--pathlab") {
+        std::process::exit(mdp::lab::main(&args[i + 1..]));
+    }
     // the sign-in-screen copy reads the owner's settings (--config-dir, from the service)
     if signin() {
         if let Some(dir) = args.iter().position(|a| a == "--config-dir").and_then(|i| args.get(i + 1)) {
