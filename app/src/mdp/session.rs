@@ -313,11 +313,18 @@ fn start_video_sender(me: Arc<Session>, conn: quinn::Connection, video: Arc<Vide
     if std::env::var_os("MANYDESK_PERF").is_some() {
         let (c, m) = (conn.clone(), me.clone());
         crate::rt::spawn(async move {
-            let mut prev = c.stats().udp_tx.bytes;
+            let mut prev = c.stats();
             while !m.closed.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                let now = c.stats().udp_tx.bytes;
-                eprintln!("[bw] tx {:.1} kB/s", (now - prev) as f64 / 1000.0);
+                let now = c.stats();
+                let (sent, lost) = (now.path.sent_packets - prev.path.sent_packets, now.path.lost_packets - prev.path.lost_packets);
+                eprintln!(
+                    "[bw] tx {:.1} kB/s, {sent} packets, {lost} lost, rtt {} ms, cwnd {} kB, congestion events {}",
+                    (now.udp_tx.bytes - prev.udp_tx.bytes) as f64 / 1000.0,
+                    now.path.rtt.as_millis(),
+                    now.path.cwnd / 1000,
+                    now.path.congestion_events - prev.path.congestion_events,
+                );
                 prev = now;
             }
         });
@@ -580,8 +587,14 @@ async fn establish(me: Arc<Session>, peer: Peer) -> Result<(), String> {
     let conn = if me.host {
         let ep = quinn::Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), Some(tls::server(&me.id, &peer.fp)?), socket, runtime).map_err(err)?;
         *me.endpoint.lock().unwrap() = Some(ep.clone());
-        let incoming = tokio::time::timeout(Duration::from_secs(15), ep.accept()).await.map_err(|_| "noroute")?.ok_or("closed")?;
-        let conn = incoming.await.map_err(err)?;
+        let incoming = tokio::time::timeout(Duration::from_secs(15), ep.accept()).await.map_err(|_| {
+            eprintln!("[mdp] host: no QUIC connection in 15 s after the punch chose {path} (relayed {relayed})");
+            "noroute"
+        })?.ok_or("closed")?;
+        let conn = incoming.await.map_err(|e| {
+            eprintln!("[mdp] host: QUIC handshake failed: {e}");
+            err(e)
+        })?;
         // the way the viewer came
         let (path, relayed) = match &served {
             Some(s) => {
@@ -604,7 +617,13 @@ async fn establish(me: Arc<Session>, peer: Peer) -> Result<(), String> {
         ep.set_default_client_config(tls::client(&me.id, &peer.fp)?);
         *me.endpoint.lock().unwrap() = Some(ep.clone());
         let connecting = ep.connect(path, "manydesk").map_err(err)?;
-        tokio::time::timeout(Duration::from_secs(15), connecting).await.map_err(|_| "noroute")?.map_err(err)?
+        tokio::time::timeout(Duration::from_secs(15), connecting).await.map_err(|_| {
+            eprintln!("[mdp] viewer: no QUIC answer in 15 s on {path} (relayed {relayed})");
+            "noroute"
+        })?.map_err(|e| {
+            eprintln!("[mdp] viewer: QUIC handshake failed on {path}: {e}");
+            err(e)
+        })?
     };
     *me.conn.lock().unwrap() = Some(conn.clone());
 
