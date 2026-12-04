@@ -3065,7 +3065,7 @@ dependencies = [
  "android_logger",
  "arboard",
  "audiopus_sys",
- "base64 0.22.1",
+ "base64 0.23.1",
  "block2 0.6.2",
  "bytes",
  "chrono",
