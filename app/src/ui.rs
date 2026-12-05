@@ -2411,9 +2411,9 @@ impl App {
             if std::env::var_os("MANYDESK_PERF").is_some() {
                 let (ts, rp) = (pic_size, rect.size() * ppp);
                 let line = format!("[draw] texture {}x{} drawn as {:.2}x{:.2} px at ({:.2},{:.2}) px", ts.x, ts.y, rp.x, rp.y, rect.min.x * ppp, rect.min.y * ppp);
-                if ctx.data_mut(|d| d.get_temp::<String>(Id::new("perf-draw")) != Some(line.clone())) {
+                if ctx.data_mut(|d| d.get_temp::<String>(Id::unique("perf-draw")) != Some(line.clone())) {
                     eprintln!("{line}");
-                    ctx.data_mut(|d| d.insert_temp(Id::new("perf-draw"), line));
+                    ctx.data_mut(|d| d.insert_temp(Id::unique("perf-draw"), line));
                 }
             }
             if mode == ViewMode::Actual {
