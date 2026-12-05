@@ -40,7 +40,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
 rcgen = "0.14"
-if-addrs = "0.13"
+if-addrs = "0.15"
 # the LAN port (lan.rs): several ManyDesks on one computer share it
 socket2 = { version = "0.6", features = ["all"] }
 bytes = "1"
