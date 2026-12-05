@@ -25,7 +25,7 @@ impl Identity {
         let ck = rcgen::generate_simple_self_signed(vec!["manydesk".into()]).map_err(|e| e.to_string())?;
         let cert = CertificateDer::from(ck.cert.der().to_vec());
         let fp = fingerprint(&cert);
-        Ok(Identity { cert, key: ck.key_pair.serialize_der(), fp })
+        Ok(Identity { cert, key: ck.signing_key.serialize_der(), fp })
     }
 
     fn key(&self) -> PrivateKeyDer<'static> {
@@ -142,4 +142,34 @@ pub fn server(me: &Identity, peer_fp: &str) -> Result<quinn::ServerConfig, Strin
     let mut s = quinn::ServerConfig::with_crypto(Arc::new(quic));
     s.transport_config(transport());
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two fresh identities pin each other and finish a QUIC handshake on loopback (the key
+    /// rcgen makes is one rustls takes).
+    #[tokio::test]
+    async fn pinned_identities_shake_hands() {
+        let (host, viewer) = (Identity::new().unwrap(), Identity::new().unwrap());
+        let server = quinn::Endpoint::server(server(&host, &viewer.fp).unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn({
+            let server = server.clone();
+            async move {
+                while let Some(inc) = server.accept().await {
+                    if let Ok(c) = inc.await {
+                        let _ = c.open_uni().await;
+                        c.closed().await;
+                    }
+                }
+            }
+        });
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(client(&viewer, &host.fp).unwrap());
+        let c = ep.connect(addr, "manydesk").unwrap().await;
+        assert!(c.is_ok(), "{c:?}");
+        assert_eq!(fingerprint(&c.unwrap().peer_identity().unwrap().downcast::<Vec<CertificateDer>>().unwrap()[0]), host.fp);
+    }
 }
