@@ -71,7 +71,7 @@ async fn turn_server(dir: &Path) -> Option<super::turn::Server> {
 }
 
 async fn run(host: bool, dir: &Path) -> Value {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::mdp::tls::ring().install_default();
     let role = if host { "host" } else { "viewer" };
     let t0 = Instant::now();
     let stun = crate::store::Store::default().stun;

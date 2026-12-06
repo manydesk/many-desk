@@ -327,7 +327,7 @@ impl Stream {
             Transport::Tcp => Ok(Self::run(tcp, transport, proxied)),
             Transport::Tls => {
                 let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-                let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(crate::mdp::tls::ring()))
                     .with_safe_default_protocol_versions()
                     .map_err(|e| e.to_string())?
                     .with_root_certificates(roots)
@@ -1072,7 +1072,7 @@ mod tests {
     #[ignore = "network"]
     fn a_relay_permits_another_relay() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::mdp::tls::ring().install_default();
         rt.block_on(async {
             let server = crate::turncfg::server(crate::store::Store::default().turn).await.unwrap().unwrap();
             let sock = UdpSocket::bind("0.0.0.0:0").await.unwrap();
@@ -1092,7 +1092,7 @@ mod tests {
     #[ignore = "network"]
     fn turn_allocates_over_tls_and_tcp() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::mdp::tls::ring().install_default();
         rt.block_on(async {
             let cfg = crate::store::Store::default().turn;
             let server = crate::turncfg::server(cfg).await.unwrap().unwrap();

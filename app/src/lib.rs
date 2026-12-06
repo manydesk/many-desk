@@ -134,7 +134,7 @@ pub fn run() -> eframe::Result<()> {
     };
     #[cfg(target_os = "macos")]
     platform::system::refresh_autostart();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::mdp::tls::ring().install_default();
     rt::handle(); // start the runtime before anything spawns
     platform::keep_responsive();
     perf::start_watchdog();
@@ -187,7 +187,8 @@ pub fn run() -> eframe::Result<()> {
 /// window procedure on its freed state.
 #[cfg(windows)]
 fn drop_dead_windows() {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, DestroyWindow, EnumThreadWindows, GetClassNameW, SetWindowLongPtrW, GWLP_WNDPROC};
     unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
@@ -218,7 +219,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     // an update's APK, once it is installed (or was turned down), goes
     platform::update::after_update();
     perf::startup("start");
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::mdp::tls::ring().install_default();
     rt::handle();
     perf::start_watchdog();
     let rx = bus::init();
@@ -233,7 +234,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
 #[cfg(target_os = "ios")]
 #[no_mangle]
 pub extern "C" fn manydesk_main() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::mdp::tls::ring().install_default();
     rt::handle();
     perf::start_watchdog();
     let rx = bus::init();

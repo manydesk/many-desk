@@ -37,8 +37,16 @@ pub fn fingerprint(cert: &CertificateDer<'_>) -> String {
     hex::encode(Sha256::digest(cert.as_ref()))
 }
 
+/// rustls with ring, for every TLS ManyDesk speaks (QUIC, TURN over TLS, HTTPS). rustls now
+/// points at aws-lc-rs for post-quantum key exchange; ring stays for its plain build on all
+/// five targets (no CMake, no NASM), and the peers pin each other's certificates anyway.
+#[allow(deprecated)]
+pub fn ring() -> CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(ring())
 }
 
 #[derive(Debug)]

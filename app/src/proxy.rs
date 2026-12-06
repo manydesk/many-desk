@@ -410,7 +410,7 @@ fn http_via(b: reqwest::ClientBuilder, proxy: Option<Proxy>) -> reqwest::ClientB
 /// own default is aws-lc with the system's verifier, which on Android needs the Java side).
 fn web_tls() -> rustls::ClientConfig {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(crate::mdp::tls::ring()))
         .with_safe_default_protocol_versions()
         .expect("ring has TLS 1.2 and 1.3")
         .with_root_certificates(roots)

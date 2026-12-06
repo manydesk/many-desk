@@ -113,7 +113,7 @@ fn service_update() {
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
         }
     };
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::mdp::tls::ring().install_default();
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
     let r: Result<String, String> = rt.block_on(async {
         // Test hook, in the service's Environment (registry, administrators only):
