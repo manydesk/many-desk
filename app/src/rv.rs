@@ -188,3 +188,38 @@ mod tests {
         assert_eq!(topic_for_id("123 456 789").len(), 64);
     }
 }
+
+/// What ManyDesk built with the earlier crate versions (sha2/hmac/pbkdf2 0.12, aes-gcm 0.10,
+/// k256 0.13) made of fixed inputs: the newer crates must still speak with older peers.
+#[cfg(test)]
+mod older_peers {
+    #[test]
+    fn hashes_keys_and_macs_are_unchanged() {
+        let key = crate::auth::derive("correct horse", "00112233445566778899aabbccddeeff");
+        assert_eq!(hex::encode(key), "39a70e71973faa4f62f39fa302888b1c0cc64549baae17b1e44670137e07257a");
+        assert_eq!(crate::auth::proof(&key, "nonce1", "hostfp", "viewerfp", Some(123456)), "583537fd0e0a8d2840cdf2f9c6b566ae520fcaf8c623cfa192d8f20993b51b03");
+        assert_eq!(crate::auth::trust_proof(&"ab".repeat(32), "nonce1", "hostfp", "viewerfp"), "c3344b99c961db14441d5125d1b2b97ec090cb222bda43ed4c0b9556c7efe354");
+        // RFC 6238's SHA-1 vector at 1111111109: 07081804
+        assert_eq!(crate::auth::totp_at(b"12345678901234567890", 1111111109), 81804);
+        let k = crate::rv::key_for_id("487812643");
+        assert_eq!(hex::encode(k), "a0aea2f9c98da8f435ddada5b852df70499903149a53633398c759c19d9f1aa4");
+        assert_eq!(crate::rv::derive_key(&k, "label").1, "ULuimvVnPH/ciQv3/MOKlLRHvOvUI9GTv7yvHWOj60M=");
+    }
+
+    #[test]
+    fn an_older_peers_sealed_message_opens() {
+        let k = crate::rv::key_for_id("487812643");
+        let v = crate::rv::open(&k, "IkMXpTEkKjg5/afJUzBtKRF9M51RZhNn8R22sS1LizowfbsnFEB51ujUuix1Gg==").unwrap();
+        assert_eq!(v, serde_json::json!({"t": "ping", "x": 1}));
+        let again = crate::rv::seal(&k, &v);
+        assert_eq!(crate::rv::open(&k, &again), Some(v));
+    }
+
+    #[test]
+    fn an_older_peers_signature_verifies() {
+        let public = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa";
+        let sig = "465152e4a335a53f568ed57e1e94340f13a148cb3e50ee0caa9ac203fafb8890c7039b7e64d5bfb80e71443fef54772405a66e0784b4daa6fb51e5441134ddfe";
+        assert!(crate::ident::verify(public, "ctx", &["a", "b"], sig));
+        assert!(!crate::ident::verify(public, "ctx", &["a", "c"], sig));
+    }
+}
