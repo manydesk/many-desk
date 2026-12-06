@@ -15,7 +15,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
-use rand::RngCore;
+use rand::Rng;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -43,7 +43,7 @@ pub fn topic_for_id(id: &str) -> String {
 
 pub fn random_topic() -> String {
     let mut b = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut b);
+    rand::rng().fill_bytes(&mut b);
     hex::encode(b)
 }
 
@@ -65,7 +65,7 @@ pub fn key_for_id(id: &str) -> Key {
 /// A fresh per-request key and its base64 form (sent inside the ID-wrapped request).
 pub fn new_session_key() -> (Key, String) {
     let mut k = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut k);
+    rand::rng().fill_bytes(&mut k);
     (k, STANDARD.encode(k))
 }
 
@@ -88,8 +88,8 @@ pub fn import_session_key(b64: &str) -> Option<Key> {
 pub fn seal(key: &Key, obj: &Value) -> String {
     let cipher = Aes256Gcm::new(key.into());
     let mut iv = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut iv);
-    let ct = cipher.encrypt(Nonce::from_slice(&iv), obj.to_string().as_bytes()).unwrap_or_default();
+    rand::rng().fill_bytes(&mut iv);
+    let ct = cipher.encrypt(&Nonce::from(iv), obj.to_string().as_bytes()).unwrap_or_default();
     let mut out = iv.to_vec();
     out.extend_from_slice(&ct);
     STANDARD.encode(out)
@@ -101,7 +101,7 @@ pub fn open(key: &Key, text: &str) -> Option<Value> {
     if bytes.len() < 13 {
         return None;
     }
-    let pt = Aes256Gcm::new(key.into()).decrypt(Nonce::from_slice(&bytes[..12]), &bytes[12..]).ok()?;
+    let pt = Aes256Gcm::new(key.into()).decrypt(&Nonce::try_from(&bytes[..12]).ok()?, &bytes[12..]).ok()?;
     let v: Value = serde_json::from_slice(&pt).ok()?;
     v["t"].is_string().then_some(v)
 }

@@ -117,7 +117,7 @@ fn accept(pipe: &File, name: &str, wait: Duration) -> bool {
 pub fn start_helper() -> Result<Pipe, String> {
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     let mut rnd = [0u8; 16];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rnd);
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut rnd);
     let name = format!(r"\\.\pipe\manydesk-input-{}", hex::encode(rnd));
     let out_name = format!("{name}-out");
     let to = serve(&name, true)?;

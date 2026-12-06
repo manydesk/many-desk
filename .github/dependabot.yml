@@ -12,23 +12,6 @@ updates:
       cargo-minor:
         update-types: [minor, patch]
     labels: [dependencies]
-    ignore:
-      # the RustCrypto 0.11 generation (sha1, sha2, md-5 on digest 0.11) only builds with hmac
-      # 0.13 and pbkdf2 0.13: they move together, by hand, not one crate at a time
-      - dependency-name: sha1
-        update-types: ["version-update:semver-major"]
-      - dependency-name: sha2
-        update-types: ["version-update:semver-major"]
-      - dependency-name: md-5
-        update-types: ["version-update:semver-major"]
-      - dependency-name: hmac
-        update-types: ["version-update:semver-major"]
-      - dependency-name: pbkdf2
-        update-types: ["version-update:semver-major"]
-      # jni 0.22 rewrote the whole API (EnvUnowned); the Android code moves to it by hand, with
-      # a phone to test on
-      - dependency-name: jni
-        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /

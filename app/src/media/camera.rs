@@ -564,9 +564,10 @@ mod platform {
 mod platform {
     use std::sync::{Arc, Mutex};
 
+    use jni::errors::LogErrorAndDefault;
     use jni::objects::{JByteArray, JClass, JString};
     use jni::sys::jint;
-    use jni::JNIEnv;
+    use jni::EnvUnowned;
 
     use super::{Format, Raw, Slot};
 
@@ -590,10 +591,10 @@ mod platform {
 
     /// One picture: I420, `rot` degrees clockwise from upright.
     #[no_mangle]
-    pub extern "system" fn Java_az_manydesk_CameraCapture_nativeFrame(env: JNIEnv, _c: JClass, data: JByteArray, w: jint, h: jint, rot: jint) {
+    pub extern "system" fn Java_az_manydesk_CameraCapture_nativeFrame(mut env: EnvUnowned, _c: JClass, data: JByteArray, w: jint, h: jint, rot: jint) {
         let Some(slot) = SLOT.lock().unwrap().clone() else { return };
         let (w, h) = (w.max(0) as usize & !1, h.max(0) as usize & !1);
-        let Ok(bytes) = env.convert_byte_array(&data) else { return };
+        let bytes: Vec<u8> = env.with_env(|env| env.convert_byte_array(&data)).resolve::<LogErrorAndDefault>();
         if w == 0 || h == 0 || bytes.len() < w * h * 3 / 2 {
             return;
         }
@@ -603,8 +604,8 @@ mod platform {
 
     /// The camera could not be opened ("denied", "nocamera" or Android's message).
     #[no_mangle]
-    pub extern "system" fn Java_az_manydesk_CameraCapture_nativeError(mut env: JNIEnv, _c: JClass, e: JString) {
-        let e: String = env.get_string(&e).map(|s| s.into()).unwrap_or_default();
+    pub extern "system" fn Java_az_manydesk_CameraCapture_nativeError(mut env: EnvUnowned, _c: JClass, e: JString) {
+        let e: String = env.with_env(|env| e.try_to_string(env)).resolve::<LogErrorAndDefault>();
         if let Some(slot) = SLOT.lock().unwrap().clone() {
             slot.fail(e);
         }
