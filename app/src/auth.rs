@@ -3,7 +3,7 @@
 //   HMAC-SHA256(K, "manydesk-auth-v1" | nonce | host fp | viewer fp [| TOTP code])
 // so neither the password nor the code crosses the network, and a man in the middle who
 // swapped TLS certificates cannot produce a proof that matches the real host's view.
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use sha2::Sha256;
 

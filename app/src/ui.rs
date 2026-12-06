@@ -1314,7 +1314,7 @@ impl App {
             p.rect_filled(thumb, tr, th::TOAST);
             if let Some((tex, gray)) = self.thumb(ui.ctx(), &r.id, &r.thumb) {
                 let tex = if state == "offline" { gray } else { tex };
-                let s = tex.size_vec2();
+                let s = tex.resolution_vec2();
                 let (ia, ta) = (s.x / s.y, thumb.width() / thumb.height());
                 let uv = if ia > ta {
                     let w = ta / ia;
@@ -3361,7 +3361,7 @@ impl App {
         let small = compact(ctx);
         let max_w = (area.width() * 0.6).clamp(120.0, 640.0);
         let mut pip = *self.pips.entry(key).or_insert(Pip { width: if small { 132.0 } else { 260.0 }, folded: false });
-        let aspect = tex.as_ref().map(|t| t.size_vec2()).filter(|s| s.x > 0.0).map(|s| s.y / s.x).unwrap_or(0.75);
+        let aspect = tex.as_ref().map(|t| t.resolution_vec2()).filter(|s| s.x > 0.0).map(|s| s.y / s.x).unwrap_or(0.75);
         pip.width = pip.width.clamp(112.0, max_w);
         let size = if pip.folded { Vec2::splat(48.0) } else { Vec2::new(pip.width, (pip.width * aspect).round()) };
         // top right, under the corner of the stage (the phone's menu button is at the bottom)
@@ -3388,7 +3388,7 @@ impl App {
                 p.add(th::shadow_lg().as_shape(rect, CornerRadius::same(10)));
                 match &tex {
                     Some(t) => {
-                        egui::Image::new((t.id(), t.size_vec2())).corner_radius(10).paint_at(ui, rect);
+                        egui::Image::new((t.id(), t.resolution_vec2())).corner_radius(10).paint_at(ui, rect);
                     }
                     None => {
                         p.rect_filled(rect, 10.0, Color32::from_gray(28));

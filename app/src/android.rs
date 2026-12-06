@@ -9,9 +9,11 @@
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-use jni::objects::{GlobalRef, JByteBuffer, JClass, JObject, JString, JValue};
-use jni::sys::{jint, jfloat};
-use jni::{JNIEnv, JavaVM};
+use jni::errors::LogErrorAndDefault;
+use jni::objects::{JByteArray, JByteBuffer, JClass, JObject, JObjectArray, JString, JValue};
+use jni::refs::Global;
+use jni::sys::{jboolean, jfloat, jint};
+use jni::{jni_sig, jni_str, Env, EnvUnowned, JavaVM};
 use winit::platform::android::activity::AndroidApp;
 
 use crate::media::capture::{Frame, Screen};
@@ -67,53 +69,68 @@ fn stderr_to_logcat() {
 // ------------------------------------------------------------------- the bridge ---
 
 fn vm() -> Option<JavaVM> {
-    let ctx = ndk_context::android_context();
-    unsafe { JavaVM::from_raw(ctx.vm().cast()) }.ok()
+    let vm = ndk_context::android_context().vm();
+    (!vm.is_null()).then(|| unsafe { JavaVM::from_raw(vm.cast()) })
 }
 
 /// az.manydesk.Bridge, loaded through the activity's class loader (FindClass on a native
 /// thread only sees the system classes).
-fn bridge(env: &mut JNIEnv) -> Option<&'static GlobalRef> {
-    static BRIDGE: OnceLock<Option<GlobalRef>> = OnceLock::new();
+fn bridge(env: &mut Env) -> Option<&'static JClass<'static>> {
+    static BRIDGE: OnceLock<Option<Global<JClass<'static>>>> = OnceLock::new();
     BRIDGE
         .get_or_init(|| {
-            let activity = unsafe { JObject::from_raw(ndk_context::android_context().context().cast()) };
-            let loader = env.call_method(&activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[]).ok()?.l().ok()?;
+            let activity = unsafe { JObject::from_raw(env, ndk_context::android_context().context().cast()) };
+            let loader = env.call_method(&activity, jni_str!("getClassLoader"), jni_sig!("()Ljava/lang/ClassLoader;"), &[]).ok()?.l().ok()?;
             let name = env.new_string("az.manydesk.Bridge").ok()?;
-            let class = env.call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)]).ok()?.l().ok()?;
+            let class = env.call_method(&loader, jni_str!("loadClass"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"), &[JValue::Object(&name)]).ok()?.l().ok()?;
+            let class = env.cast_local::<JClass>(class).ok()?;
             env.new_global_ref(class).ok()
         })
-        .as_ref()
+        .as_deref()
 }
 
-/// Runs `f` with an attached JNIEnv and the Bridge class; Java exceptions are cleared.
-fn with_bridge<T>(f: impl FnOnce(&mut JNIEnv, &JClass) -> Option<T>) -> Option<T> {
-    let vm = vm()?;
-    let mut env = vm.attach_current_thread_permanently().ok()?;
-    let class = bridge(&mut env)?;
-    let class: &JClass = class.as_obj().into();
-    let out = f(&mut env, class);
-    if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_describe();
-        let _ = env.exception_clear();
+/// Runs `f` with an attached Env and the Bridge class; Java exceptions are cleared.
+fn with_bridge<T>(f: impl FnOnce(&mut Env, &JClass) -> Option<T>) -> Option<T> {
+    vm()?
+        .attach_current_thread(|env| -> jni::errors::Result<Option<T>> {
+            let Some(class) = bridge(env) else { return Ok(None) };
+            let out = f(env, class);
+            if env.exception_check() {
+                env.exception_describe();
+                env.exception_clear();
+            }
+            Ok(out)
+        })
+        .ok()
+        .flatten()
+}
+
+/// A Java String (or null: None) from a method's result.
+fn string(env: &mut Env, o: JObject) -> Option<String> {
+    if o.is_null() {
+        return None;
     }
-    out
+    env.cast_local::<JString>(o).ok()?.try_to_string(env).ok()
+}
+
+/// Calls a static `()V` Bridge method.
+macro_rules! call_void {
+    ($name:literal) => {
+        with_bridge(|env, c| env.call_static_method(c, jni_str!($name), jni_sig!("()V"), &[]).ok().map(|_| ()))
+    };
 }
 
 pub fn set_clipboard_text(text: &str) {
     with_bridge(|env, c| {
         let s = env.new_string(text).ok()?;
-        env.call_static_method(c, "setClip", "(Ljava/lang/String;)V", &[JValue::Object(&s)]).ok().map(|_| ())
+        env.call_static_method(c, jni_str!("setClip"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&s)]).ok().map(|_| ())
     });
 }
 
 pub fn clipboard_text() -> Option<String> {
     with_bridge(|env, c| {
-        let o = env.call_static_method(c, "getClip", "()Ljava/lang/String;", &[]).ok()?.l().ok()?;
-        if o.is_null() {
-            return None;
-        }
-        env.get_string(&JString::from(o)).ok().map(Into::into)
+        let o = env.call_static_method(c, jni_str!("getClip"), jni_sig!("()Ljava/lang/String;"), &[]).ok()?.l().ok()?;
+        string(env, o)
     })
 }
 
@@ -122,28 +139,29 @@ pub fn clipboard_text() -> Option<String> {
 pub fn install_apk(path: &std::path::Path) -> Result<(), String> {
     with_bridge(|env, c| {
         let s = env.new_string(path.to_string_lossy()).ok()?;
-        let o = env.call_static_method(c, "installApk", "(Ljava/lang/String;)Ljava/lang/String;", &[JValue::Object(&s)]).ok()?.l().ok()?;
-        Some(if o.is_null() { Ok(()) } else { Err(env.get_string(&JString::from(o)).ok().map(String::from).unwrap_or_default()) })
+        let o = env.call_static_method(c, jni_str!("installApk"), jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"), &[JValue::Object(&s)]).ok()?.l().ok()?;
+        Some(if o.is_null() { Ok(()) } else { Err(string(env, o).unwrap_or_default()) })
     })
     .unwrap_or_else(|| Err("no Java bridge".into()))
 }
 
 /// The installer did not put the update in: the user cancelled it, or it failed.
 #[no_mangle]
-pub extern "system" fn Java_az_manydesk_Bridge_nativeUpdateFailed(mut env: JNIEnv, _c: JClass, cancelled: jni::sys::jboolean, msg: JString) {
-    let msg: String = env.get_string(&msg).map(Into::into).unwrap_or_default();
+pub extern "system" fn Java_az_manydesk_Bridge_nativeUpdateFailed(mut env: EnvUnowned, _c: JClass, cancelled: jboolean, msg: JString) {
+    let msg: String = env.with_env(|env| msg.try_to_string(env)).resolve::<LogErrorAndDefault>();
     log::warn!("[update] installer: cancelled {cancelled}, {msg}");
-    crate::bus::emit("update:failed", serde_json::json!({ "cancelled": cancelled != 0, "e": msg }));
+    crate::bus::emit("update:failed", serde_json::json!({ "cancelled": cancelled, "e": msg }));
 }
 
 /// The home-screen wallpaper as a JPEG (Bridge.wallpaper), or None.
 pub fn wallpaper_jpeg(max_width: i32) -> Option<Vec<u8>> {
     with_bridge(|env, c| {
-        let o = env.call_static_method(c, "wallpaper", "(I)[B", &[JValue::Int(max_width)]).ok()?.l().ok()?;
+        let o = env.call_static_method(c, jni_str!("wallpaper"), jni_sig!("(I)[B"), &[JValue::Int(max_width)]).ok()?.l().ok()?;
         if o.is_null() {
             return None;
         }
-        env.convert_byte_array(jni::objects::JByteArray::from(o)).ok()
+        let a = env.cast_local::<JByteArray>(o).ok()?;
+        env.convert_byte_array(&a).ok()
     })
 }
 
@@ -151,30 +169,34 @@ pub fn wallpaper_jpeg(max_width: i32) -> Option<Vec<u8>> {
 pub fn inject(cmd: &str) {
     with_bridge(|env, c| {
         let s = env.new_string(cmd).ok()?;
-        env.call_static_method(c, "inject", "(Ljava/lang/String;)V", &[JValue::Object(&s)]).ok().map(|_| ())
+        env.call_static_method(c, jni_str!("inject"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&s)]).ok().map(|_| ())
     });
 }
 
 /// The session camera (CameraCapture.java) on or off; pictures come to media/camera.rs.
 pub fn camera(on: bool) {
-    with_bridge(|env, c| env.call_static_method(c, if on { "startCamera" } else { "stopCamera" }, "()V", &[]).ok().map(|_| ()));
+    if on {
+        call_void!("startCamera");
+    } else {
+        call_void!("stopCamera");
+    }
 }
 
 /// Whether the accessibility service (remote control of this phone) is on.
 pub fn input_ready() -> bool {
-    with_bridge(|env, c| env.call_static_method(c, "inputReady", "()Z", &[]).ok()?.z().ok()).unwrap_or(false)
+    with_bridge(|env, c| env.call_static_method(c, jni_str!("inputReady"), jni_sig!("()Z"), &[]).ok()?.z().ok()).unwrap_or(false)
 }
 
 /// The texts Android shows for ManyDesk (notifications), in the app's language.
 fn push_texts() {
     let kv: Vec<String> = ["n.reqChannel", "n.reqText", "n.shareChannel", "n.shareText"].iter().flat_map(|k| [k.to_string(), crate::i18n::t(k)]).collect();
     with_bridge(move |env, c| {
-        let arr = env.new_object_array(kv.len() as i32, "java/lang/String", JObject::null()).ok()?;
+        let arr = JObjectArray::<JString>::new(env, kv.len(), JString::null()).ok()?;
         for (i, s) in kv.iter().enumerate() {
             let js = env.new_string(s).ok()?;
-            env.set_object_array_element(&arr, i as i32, js).ok()?;
+            arr.set_element(env, i, &js).ok()?;
         }
-        env.call_static_method(c, "setTexts", "([Ljava/lang/String;)V", &[JValue::Object(&arr)]).ok().map(|_| ())
+        env.call_static_method(c, jni_str!("setTexts"), jni_sig!("([Ljava/lang/String;)V"), &[JValue::Object(&arr)]).ok().map(|_| ())
     });
 }
 
@@ -192,20 +214,20 @@ pub fn notify_request(name: Option<&str>) {
     with_bridge(move |env, c| {
         let s = match &name {
             Some(n) => env.new_string(n).ok()?,
-            None => JString::from(JObject::null()),
+            None => JString::null(),
         };
-        env.call_static_method(c, "notifyRequest", "(Ljava/lang/String;)V", &[JValue::Object(&s)]).ok().map(|_| ())
+        env.call_static_method(c, jni_str!("notifyRequest"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&s)]).ok().map(|_| ())
     });
 }
 
 /// Settings → Accessibility, where remote control of this phone is turned on.
 pub fn open_input_settings() {
-    with_bridge(|env, c| env.call_static_method(c, "openInputSettings", "()V", &[]).ok().map(|_| ()));
+    call_void!("openInputSettings");
 }
 
 /// ManyDesk's App info page (where "Allow restricted settings" is).
 pub fn open_app_info() {
-    with_bridge(|env, c| env.call_static_method(c, "openAppInfo", "()V", &[]).ok().map(|_| ()));
+    call_void!("openAppInfo");
 }
 
 /// The shared storage (/storage/emulated/0) when ManyDesk may read it ("All files access").
@@ -216,17 +238,17 @@ pub fn shared_storage() -> Option<std::path::PathBuf> {
 
 /// Whether "All files access" is on (the file manager needs it for the phone's files).
 pub fn files_access() -> bool {
-    with_bridge(|env, c| env.call_static_method(c, "filesAccess", "()Z", &[]).ok()?.z().ok()).unwrap_or(false)
+    with_bridge(|env, c| env.call_static_method(c, jni_str!("filesAccess"), jni_sig!("()Z"), &[]).ok()?.z().ok()).unwrap_or(false)
 }
 
 /// Opens the system page that grants "All files access".
 pub fn open_files_access() {
-    with_bridge(|env, c| env.call_static_method(c, "openFilesAccess", "()V", &[]).ok().map(|_| ()));
+    call_void!("openFilesAccess");
 }
 
 /// Shows or hides the soft keyboard (typing into a remote session).
 pub fn soft_keyboard(show: bool) {
-    with_bridge(|env, c| env.call_static_method(c, "keyboard", "(Z)V", &[JValue::Bool(show as u8)]).ok().map(|_| ()));
+    with_bridge(|env, c| env.call_static_method(c, jni_str!("keyboard"), jni_sig!("(Z)V"), &[JValue::Bool(show)]).ok().map(|_| ()));
 }
 
 /// Keeps the soft keyboard up exactly while egui wants typing (a focused text field, or a
@@ -278,7 +300,7 @@ pub fn early_input(sid: u32, ev: &serde_json::Value) -> bool {
 static DISPLAY: Mutex<(u32, u32, f32)> = Mutex::new((1080, 2400, 2.75));
 
 #[no_mangle]
-pub extern "system" fn Java_az_manydesk_Bridge_nativeDisplay(_env: JNIEnv, _c: JClass, w: jint, h: jint, density: jfloat) {
+pub extern "system" fn Java_az_manydesk_Bridge_nativeDisplay(_env: EnvUnowned, _c: JClass, w: jint, h: jint, density: jfloat) {
     *DISPLAY.lock().unwrap() = (w.max(1) as u32, h.max(1) as u32, density);
 }
 
@@ -286,7 +308,7 @@ pub extern "system" fn Java_az_manydesk_Bridge_nativeDisplay(_env: JNIEnv, _c: J
 static INSETS: Mutex<(i32, i32, i32, i32)> = Mutex::new((0, 0, 0, 0));
 
 #[no_mangle]
-pub extern "system" fn Java_az_manydesk_Bridge_nativeInsets(_env: JNIEnv, _c: JClass, top: jint, bottom: jint, left: jint, right: jint) {
+pub extern "system" fn Java_az_manydesk_Bridge_nativeInsets(_env: EnvUnowned, _c: JClass, top: jint, bottom: jint, left: jint, right: jint) {
     *INSETS.lock().unwrap() = (top, bottom, left, right);
 }
 
@@ -324,8 +346,13 @@ static CAPTURE: Capture = Capture { latest: Mutex::new((0, None)), cond: Condvar
 
 /// A frame from ScreenCapture.java's ImageReader (RGBA_8888, rows `stride` bytes apart).
 #[no_mangle]
-pub extern "system" fn Java_az_manydesk_ScreenCapture_nativeFrame(env: JNIEnv, _c: JClass, buf: JByteBuffer, w: jint, h: jint, stride: jint) {
-    let (Ok(ptr), Ok(cap)) = (env.get_direct_buffer_address(&buf), env.get_direct_buffer_capacity(&buf)) else { return };
+pub extern "system" fn Java_az_manydesk_ScreenCapture_nativeFrame(mut env: EnvUnowned, _c: JClass, buf: JByteBuffer, w: jint, h: jint, stride: jint) {
+    let Some((ptr, cap)) = env
+        .with_env(|env| -> jni::errors::Result<_> { Ok(Some((env.get_direct_buffer_address(&buf)?, env.get_direct_buffer_capacity(&buf)?))) })
+        .resolve::<LogErrorAndDefault>()
+    else {
+        return;
+    };
     let (w, h, stride) = (w.max(0) as usize, h.max(0) as usize, stride.max(0) as usize);
     if w == 0 || h == 0 || stride < w * 4 || cap < stride * (h - 1) + w * 4 {
         return;
@@ -343,7 +370,7 @@ pub extern "system" fn Java_az_manydesk_ScreenCapture_nativeFrame(env: JNIEnv, _
 
 /// The user turned sharing down (or Android stopped it).
 #[no_mangle]
-pub extern "system" fn Java_az_manydesk_ScreenCapture_nativeStopped(_env: JNIEnv, _c: JClass) {
+pub extern "system" fn Java_az_manydesk_ScreenCapture_nativeStopped(_env: EnvUnowned, _c: JClass) {
     eprintln!("[android] screen capture stopped");
 }
 
@@ -359,7 +386,7 @@ impl ScreenSource {
         let mut users = CAPTURE.users.lock().unwrap();
         if *users == 0 {
             push_texts();
-            with_bridge(|env, c| env.call_static_method(c, "startCapture", "()V", &[]).ok().map(|_| ()));
+            call_void!("startCapture");
         }
         *users += 1;
         Ok(ScreenSource { seen: 0, last: None })
@@ -383,7 +410,7 @@ impl Drop for ScreenSource {
         let mut users = CAPTURE.users.lock().unwrap();
         *users = users.saturating_sub(1);
         if *users == 0 {
-            with_bridge(|env, c| env.call_static_method(c, "stopCapture", "()V", &[]).ok().map(|_| ()));
+            call_void!("stopCapture");
             *CAPTURE.latest.lock().unwrap() = (0, None);
         }
     }

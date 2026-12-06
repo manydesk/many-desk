@@ -82,10 +82,15 @@ impl TermView {
     pub fn resize(&mut self, rows: u16, cols: u16) {
         if (rows, cols) != self.size && rows > 1 && cols > 1 {
             self.size = (rows, cols);
-            self.parser.screen_mut().set_size(rows, cols);
+            self.parser.screen_mut().set_size(nz(rows), nz(cols));
             self.tx.send(json!({ "t": "term", "op": "size", "id": self.id, "cols": cols, "rows": rows }));
         }
     }
+}
+
+/// A terminal side for vt100, which takes no zero.
+fn nz(v: u16) -> std::num::NonZeroU16 {
+    std::num::NonZeroU16::new(v).unwrap_or(std::num::NonZeroU16::MIN)
 }
 
 #[cfg(not(mobile))]
@@ -253,7 +258,7 @@ impl Core {
         let tx = Ordered::new(s);
         tx.send(json!({ "t": "term", "op": "open", "id": id, "cols": cols, "rows": rows }));
         let tab = self.tab(key).unwrap();
-        tab.term = Some(TermView { id, parser: vt100::Parser::new(rows, cols, SCROLLBACK), ended: None, size: (rows, cols), tx });
+        tab.term = Some(TermView { id, parser: vt100::Parser::new(nz(rows), nz(cols), SCROLLBACK), ended: None, size: (rows, cols), tx });
         tab.term_open = true;
     }
 

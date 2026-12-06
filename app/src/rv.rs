@@ -15,7 +15,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
-use rand::RngCore;
+use rand::Rng;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -43,7 +43,7 @@ pub fn topic_for_id(id: &str) -> String {
 
 pub fn random_topic() -> String {
     let mut b = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut b);
+    rand::rng().fill_bytes(&mut b);
     hex::encode(b)
 }
 
@@ -65,7 +65,7 @@ pub fn key_for_id(id: &str) -> Key {
 /// A fresh per-request key and its base64 form (sent inside the ID-wrapped request).
 pub fn new_session_key() -> (Key, String) {
     let mut k = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut k);
+    rand::rng().fill_bytes(&mut k);
     (k, STANDARD.encode(k))
 }
 
@@ -88,8 +88,8 @@ pub fn import_session_key(b64: &str) -> Option<Key> {
 pub fn seal(key: &Key, obj: &Value) -> String {
     let cipher = Aes256Gcm::new(key.into());
     let mut iv = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut iv);
-    let ct = cipher.encrypt(Nonce::from_slice(&iv), obj.to_string().as_bytes()).unwrap_or_default();
+    rand::rng().fill_bytes(&mut iv);
+    let ct = cipher.encrypt(&Nonce::from(iv), obj.to_string().as_bytes()).unwrap_or_default();
     let mut out = iv.to_vec();
     out.extend_from_slice(&ct);
     STANDARD.encode(out)
@@ -101,7 +101,7 @@ pub fn open(key: &Key, text: &str) -> Option<Value> {
     if bytes.len() < 13 {
         return None;
     }
-    let pt = Aes256Gcm::new(key.into()).decrypt(Nonce::from_slice(&bytes[..12]), &bytes[12..]).ok()?;
+    let pt = Aes256Gcm::new(key.into()).decrypt(&Nonce::try_from(&bytes[..12]).ok()?, &bytes[12..]).ok()?;
     let v: Value = serde_json::from_slice(&pt).ok()?;
     v["t"].is_string().then_some(v)
 }
@@ -186,5 +186,40 @@ mod tests {
     fn ids() {
         assert_eq!(format_id("123456789"), "123 456 789");
         assert_eq!(topic_for_id("123 456 789").len(), 64);
+    }
+}
+
+/// What ManyDesk built with the earlier crate versions (sha2/hmac/pbkdf2 0.12, aes-gcm 0.10,
+/// k256 0.13) made of fixed inputs: the newer crates must still speak with older peers.
+#[cfg(test)]
+mod older_peers {
+    #[test]
+    fn hashes_keys_and_macs_are_unchanged() {
+        let key = crate::auth::derive("correct horse", "00112233445566778899aabbccddeeff");
+        assert_eq!(hex::encode(key), "39a70e71973faa4f62f39fa302888b1c0cc64549baae17b1e44670137e07257a");
+        assert_eq!(crate::auth::proof(&key, "nonce1", "hostfp", "viewerfp", Some(123456)), "583537fd0e0a8d2840cdf2f9c6b566ae520fcaf8c623cfa192d8f20993b51b03");
+        assert_eq!(crate::auth::trust_proof(&"ab".repeat(32), "nonce1", "hostfp", "viewerfp"), "c3344b99c961db14441d5125d1b2b97ec090cb222bda43ed4c0b9556c7efe354");
+        // RFC 6238's SHA-1 vector at 1111111109: 07081804
+        assert_eq!(crate::auth::totp_at(b"12345678901234567890", 1111111109), 81804);
+        let k = crate::rv::key_for_id("487812643");
+        assert_eq!(hex::encode(k), "a0aea2f9c98da8f435ddada5b852df70499903149a53633398c759c19d9f1aa4");
+        assert_eq!(crate::rv::derive_key(&k, "label").1, "ULuimvVnPH/ciQv3/MOKlLRHvOvUI9GTv7yvHWOj60M=");
+    }
+
+    #[test]
+    fn an_older_peers_sealed_message_opens() {
+        let k = crate::rv::key_for_id("487812643");
+        let v = crate::rv::open(&k, "IkMXpTEkKjg5/afJUzBtKRF9M51RZhNn8R22sS1LizowfbsnFEB51ujUuix1Gg==").unwrap();
+        assert_eq!(v, serde_json::json!({"t": "ping", "x": 1}));
+        let again = crate::rv::seal(&k, &v);
+        assert_eq!(crate::rv::open(&k, &again), Some(v));
+    }
+
+    #[test]
+    fn an_older_peers_signature_verifies() {
+        let public = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa";
+        let sig = "465152e4a335a53f568ed57e1e94340f13a148cb3e50ee0caa9ac203fafb8890c7039b7e64d5bfb80e71443fef54772405a66e0784b4daa6fb51e5441134ddfe";
+        assert!(crate::ident::verify(public, "ctx", &["a", "b"], sig));
+        assert!(!crate::ident::verify(public, "ctx", &["a", "c"], sig));
     }
 }
