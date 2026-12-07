@@ -4,7 +4,7 @@ pub mod lab;
 pub mod net;
 pub mod session;
 mod sim;
-mod tls;
+pub(crate) mod tls;
 pub mod turn;
 
 pub use session::{Media, Peer, Session};

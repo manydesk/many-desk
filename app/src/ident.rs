@@ -12,8 +12,9 @@
 //   "manydesk-hi-v1"    ID, MACs, own IPs, ts                                   (LAN)
 use std::sync::OnceLock;
 
+use k256::elliptic_curve::Generate;
 use k256::schnorr::{Signature, SigningKey, VerifyingKey};
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 
 static KEY: OnceLock<SigningKey> = OnceLock::new();
@@ -23,18 +24,18 @@ pub const MAX_SKEW_MS: i64 = 10 * 60 * 1000;
 
 /// A new secret key (hex), for a settings file that has none.
 pub fn generate() -> String {
-    hex::encode(SigningKey::random(&mut rand::thread_rng()).to_bytes())
+    hex::encode(SigningKey::generate_from_rng(&mut rand::rng()).to_bytes())
 }
 
 /// Use this secret (hex) from now on. Only the first call counts; a key that does not
 /// parse leaves an ephemeral one (this run then signs with a key nobody has pinned).
 pub fn init(secret_hex: &str) {
-    let key = hex::decode(secret_hex).ok().and_then(|b| SigningKey::from_bytes(&b).ok());
-    let _ = KEY.set(key.unwrap_or_else(|| SigningKey::random(&mut rand::thread_rng())));
+    let key = hex::decode(secret_hex).ok().and_then(|b| SigningKey::from_slice(&b).ok());
+    let _ = KEY.set(key.unwrap_or_else(|| SigningKey::generate_from_rng(&mut rand::rng())));
 }
 
 fn key() -> &'static SigningKey {
-    KEY.get_or_init(|| SigningKey::random(&mut rand::thread_rng()))
+    KEY.get_or_init(|| SigningKey::generate_from_rng(&mut rand::rng()))
 }
 
 /// Our public key: 64 hex digits (x-only, BIP-340).
@@ -56,13 +57,13 @@ fn digest(ctx: &str, parts: &[&str]) -> [u8; 32] {
 /// Signature (128 hex digits) over the context and parts.
 pub fn sign(ctx: &str, parts: &[&str]) -> String {
     let mut aux = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut aux);
+    rand::rng().fill_bytes(&mut aux);
     key().sign_raw(&digest(ctx, parts), &aux).map(|s| hex::encode(s.to_bytes())).unwrap_or_default()
 }
 
 /// Whether `sig` is `pubkey`'s signature over the context and parts.
 pub fn verify(pubkey: &str, ctx: &str, parts: &[&str], sig: &str) -> bool {
-    let Some(pk) = hex::decode(pubkey).ok().and_then(|b| VerifyingKey::from_bytes(&b).ok()) else { return false };
+    let Some(pk) = hex::decode(pubkey).ok().and_then(|b| VerifyingKey::from_slice(&b).ok()) else { return false };
     // (k256 panics on a slice that is not 64 bytes)
     let Some(sig) = hex::decode(sig).ok().filter(|b| b.len() == 64).and_then(|b| Signature::try_from(b.as_slice()).ok()) else { return false };
     pk.verify_raw(&digest(ctx, parts), &sig).is_ok()
@@ -122,7 +123,7 @@ mod tests {
         assert!(!verify(&pk, "ctx2", &["a", "b"], &sig));
         assert!(!verify(&pk, "ctx", &["a", "c"], &sig));
         assert!(!verify(&pk, "ctx", &["ab", ""], &sig));
-        let other = hex::encode(SigningKey::random(&mut rand::thread_rng()).verifying_key().to_bytes());
+        let other = hex::encode(SigningKey::generate_from_rng(&mut rand::rng()).verifying_key().to_bytes());
         assert!(!verify(&other, "ctx", &["a", "b"], &sig));
         assert!(!verify(&pk, "ctx", &["a", "b"], "00"));
         assert!(!verify("zz", "ctx", &["a", "b"], &sig));

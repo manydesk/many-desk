@@ -1,6 +1,6 @@
 [package]
 name = "manydesk"
-version = "0.31.1"
+version = "0.31.2"
 edition = "2021"
 description = "ManyDesk — native remote desktop (egui UI, MDP transport)"
 license = "Apache-2.0"
@@ -12,27 +12,27 @@ repository = "https://github.com/manydesk/many-desk"
 test-hooks = []
 
 [dependencies]
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wayland", "x11"] }
-egui = "0.37"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wayland", "x11"] }
+egui = "0.38"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-k256 = { version = "0.13", features = ["schnorr"] }
-hmac = "0.12"
-sha1 = "0.10"
-md5 = { package = "md-5", version = "0.10" }
-sha2 = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+k256 = { version = "0.14", features = ["schnorr"] }
+hmac = "0.13"
+sha1 = "0.11"
+md5 = { package = "md-5", version = "0.11" }
+sha2 = "0.11"
 hex = "0.4"
-rand = "0.8"
-aes-gcm = "0.10"
-pbkdf2 = { version = "0.12", features = ["hmac"] }
+rand = "0.10"
+aes-gcm = "0.11"
+pbkdf2 = { version = "0.13", features = ["hmac"] }
 flate2 = "1"
 base64 = "0.23"
 sys-locale = "0.3"
-gethostname = "0.5"
+gethostname = "1.1"
 directories = "6"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
@@ -51,16 +51,16 @@ resvg = { version = "0.50", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 cpal = "0.18"
 audiopus_sys = { version = "0.2", features = ["static"] }
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 # the remote terminal's screen (viewer side)
-vt100 = "0.16"
+vt100 = "0.18"
 
 # Desktop only: screen capture, file dialogs and the clipboard (the phones have their own,
 # see src/android.rs and src/ios.rs).
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 # "clipboard": egui's text fields, Copy/Paste events and copy_text use the system clipboard
-eframe = { version = "0.37", default-features = false, features = ["clipboard"] }
+eframe = { version = "0.38", default-features = false, features = ["clipboard"] }
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 xcap = "0.9"
 rfd = "0.18"
@@ -71,17 +71,17 @@ portable-pty = "0.9"
 
 # OpenGL everywhere but iOS, which has Metal only (wgpu).
 [target.'cfg(not(target_os = "ios"))'.dependencies]
-eframe = { version = "0.37", default-features = false, features = ["glow"] }
+eframe = { version = "0.38", default-features = false, features = ["glow"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
-eframe = { version = "0.37", default-features = false, features = ["wgpu"] }
+eframe = { version = "0.38", default-features = false, features = ["wgpu"] }
 objc2 = "0.6"
 objc2-foundation = "0.3"
 
 [target.'cfg(target_os = "android")'.dependencies]
-eframe = { version = "0.37", default-features = false, features = ["android-native-activity"] }
+eframe = { version = "0.38", default-features = false, features = ["android-native-activity"] }
 winit = { version = "0.30", features = ["android-native-activity"] }
-jni = "0.21"
+jni = "0.22"
 libc = "0.2"
 ndk-context = "0.1"
 android_logger = "0.15"
@@ -99,16 +99,16 @@ objc2-core-video = "0.3"
 objc2-core-foundation = "0.3"
 dispatch2 = "0.3"
 block2 = "0.6"
-tray-icon = "0.26"
+tray-icon = "0.28"
 
 [target.'cfg(windows)'.dependencies]
-tray-icon = "0.26"
-windows-sys = { version = "0.59", features = ["Win32_System_Power", "Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_System_Shutdown", "Win32_System_Services", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_System_Environment", "Win32_System_LibraryLoader", "Win32_System_StationsAndDesktops", "Win32_Security", "Win32_Foundation", "Win32_System_DataExchange", "Win32_Graphics_Gdi", "Win32_Security_Authorization", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_IO"] }
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+tray-icon = "0.28"
+windows-sys = { version = "0.101", features = ["Win32_System_Power", "Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_System_Shutdown", "Win32_System_Services", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_System_Environment", "Win32_System_LibraryLoader", "Win32_System_StationsAndDesktops", "Win32_Security", "Win32_Foundation", "Win32_System_DataExchange", "Win32_Graphics_Gdi", "Win32_Security_Authorization", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_IO"] }
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gstreamer = "0.23"
-gstreamer-app = "0.23"
+gstreamer = "0.25"
+gstreamer-app = "0.25"
 x11rb = { version = "0.14", features = ["shm", "xtest", "xfixes", "randr"] }
 libc = "0.2"
 ksni = "0.3"

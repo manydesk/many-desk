@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use k256::elliptic_curve::Generate;
 use k256::schnorr::{Signature, SigningKey, VerifyingKey};
-use rand::RngCore;
+use rand::Rng;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -104,7 +105,7 @@ fn now_ms() -> i64 {
 
 fn rand_hex(n: usize) -> String {
     let mut b = vec![0u8; n];
-    rand::thread_rng().fill_bytes(&mut b);
+    rand::rng().fill_bytes(&mut b);
     hex::encode(b)
 }
 
@@ -112,7 +113,7 @@ fn rand_hex(n: usize) -> String {
 /// The event's author signed its id (BIP-340).
 fn sig_ok(ev: &Value, id: &str) -> bool {
     (|| -> Option<bool> {
-        let pk = VerifyingKey::from_bytes(&hex::decode(ev["pubkey"].as_str()?).ok()?).ok()?;
+        let pk = VerifyingKey::from_slice(&hex::decode(ev["pubkey"].as_str()?).ok()?).ok()?;
         // k256 panics on a signature that is not 64 bytes: anyone could send one
         let sig = hex::decode(ev["sig"].as_str()?).ok().filter(|b| b.len() == 64)?;
         let sig = Signature::try_from(sig.as_slice()).ok()?;
@@ -128,7 +129,7 @@ fn event_id(ev: &Value) -> String {
 
 impl Rendezvous {
     pub fn new(emit: Emit) -> Arc<Self> {
-        let sk = SigningKey::random(&mut rand::thread_rng());
+        let sk = SigningKey::generate_from_rng(&mut rand::rng());
         let pubkey = hex::encode(sk.verifying_key().to_bytes());
         let endpoints = RELAYS
             .iter()
@@ -243,7 +244,7 @@ impl Rendezvous {
         let id = event_id(&ev);
         let id_bytes = hex::decode(&id).unwrap_or_default();
         let mut aux = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut aux);
+        rand::rng().fill_bytes(&mut aux);
         let sig = match self.sk.sign_raw(&id_bytes, &aux) {
             Ok(s) => hex::encode(s.to_bytes()),
             Err(_) => return PublishResult { ok: 0, sent: 0, relays: 0, brokers: 0 },
@@ -493,7 +494,7 @@ fn mqtt_connect(client_id: &str) -> Vec<u8> {
 
 fn packet_id() -> [u8; 2] {
     let mut b = [0u8; 2];
-    rand::thread_rng().fill_bytes(&mut b);
+    rand::rng().fill_bytes(&mut b);
     if b == [0, 0] {
         b[1] = 1;
     }
@@ -651,7 +652,7 @@ mod sig_tests {
 
     #[test]
     fn odd_signatures_are_refused_not_fatal() {
-        let sk = SigningKey::random(&mut rand::thread_rng());
+        let sk = SigningKey::generate_from_rng(&mut rand::rng());
         let pubkey = hex::encode(sk.verifying_key().to_bytes());
         let id = "11".repeat(32);
         for sig in ["", "00", &"ab".repeat(31), &"ab".repeat(33), &"zz".repeat(64)] {

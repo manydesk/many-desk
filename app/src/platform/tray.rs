@@ -62,13 +62,13 @@ pub fn start() {
         return;
     }
     let (open_id, quit_id) = (open.id().clone(), quit.id().clone());
-    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
         if e.id == open_id {
             request_show();
         } else if e.id == quit_id {
             request_quit();
         }
-    }));
+    })));
     // Windows: a left click opens the window, the right one the menu (as AnyDesk's icon)
     TrayIconEvent::set_event_handler(Some(|e: TrayIconEvent| {
         if matches!(e, TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } | TrayIconEvent::DoubleClick { .. }) {

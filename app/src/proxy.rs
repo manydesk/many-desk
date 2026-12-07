@@ -386,6 +386,7 @@ pub fn http(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
 }
 
 fn http_via(b: reqwest::ClientBuilder, proxy: Option<Proxy>) -> reqwest::ClientBuilder {
+    let b = b.tls_backend_preconfigured(web_tls());
     match proxy {
         Some(p) => {
             let mut px = match reqwest::Proxy::all(format!("http://{}", p.addr())) {
@@ -403,6 +404,17 @@ fn http_via(b: reqwest::ClientBuilder, proxy: Option<Proxy>) -> reqwest::ClientB
         }
         None => b.no_proxy(),
     }
+}
+
+/// TLS for HTTPS: ring with the Mozilla roots built in, the same on every platform (reqwest's
+/// own default is aws-lc with the system's verifier, which on Android needs the Java side).
+fn web_tls() -> rustls::ClientConfig {
+    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(crate::mdp::tls::ring()))
+        .with_safe_default_protocol_versions()
+        .expect("ring has TLS 1.2 and 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
 }
 
 /// Settings → Proxy → Test: the ways out with settings `c` (an HTTPS request, and the

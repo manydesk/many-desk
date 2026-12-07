@@ -204,7 +204,7 @@ impl App {
         if copy {
             ui.ctx().copy_text(screen.contents());
         }
-        let (srows, scols) = screen.size();
+        let (srows, scols) = (screen.size().0.get(), screen.size().1.get());
         for r in 0..srows {
             let y = inner.top() + r as f32 * cell.y;
             for c in 0..scols {
