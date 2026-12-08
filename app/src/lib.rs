@@ -180,6 +180,11 @@ pub fn run() -> eframe::Result<()> {
     }
     #[cfg(windows)]
     drop(instance.take());
+    // "Quit" in the tray icon's menu: tell the service not to start it again
+    #[cfg(windows)]
+    if r.is_ok() && platform::tray::QUIT.load(std::sync::atomic::Ordering::SeqCst) {
+        std::process::exit(platform::instance::QUIT);
+    }
     r
 }
 

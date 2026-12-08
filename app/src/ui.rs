@@ -510,6 +510,14 @@ impl eframe::App for App {
         self.tick_core();
         crate::perf::phase("logic");
         self.tray_logic(ctx);
+        // the window's close button: ManyDesk goes on in the tray (AnyDesk does the same);
+        // "Quit" in the icon's menu ends it. Here, not in ui(): a minimized or hidden
+        // window runs only this, and a close it did not cancel quit the app (the service
+        // then started it again, window and all).
+        if ctx.input(|i| i.viewport().close_requested()) && crate::platform::tray::active() && !crate::platform::tray::QUIT.load(std::sync::atomic::Ordering::SeqCst) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_to_tray(ctx);
+        }
         // Keep ticking while sessions exist, also when the window is hidden (then eframe
         // runs only this, not ui()).
         if !self.core.tabs.is_empty() || !self.core.hosts.is_empty() || self.core.pending.is_some() {
@@ -533,12 +541,6 @@ impl eframe::App for App {
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
-        }
-        // the window's close button: ManyDesk goes on in the tray (AnyDesk does the same);
-        // "Quit" in the icon's menu ends it
-        if ctx.input(|i| i.viewport().close_requested()) && crate::platform::tray::active() && !crate::platform::tray::QUIT.load(std::sync::atomic::Ordering::SeqCst) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.hide_to_tray(&ctx);
         }
         self.update_tick(&ctx);
         let active = self.core.active.filter(|k| self.core.tabs.iter().any(|t| t.key == *k));
