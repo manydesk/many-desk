@@ -222,3 +222,22 @@ pub fn refresh_autostart() {
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
+
+/// The system's alert sound: a connection request is waiting (AnyDesk rings too).
+#[cfg_attr(mobile, allow(dead_code))]
+pub fn alert_sound() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+        use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK;
+        MessageBeep(MB_ICONASTERISK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "AppKit", kind = "framework")]
+        extern "C" {
+            fn NSBeep();
+        }
+        unsafe { NSBeep() };
+    }
+}
