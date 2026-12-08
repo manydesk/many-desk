@@ -92,6 +92,8 @@ pub struct App {
     hidden: bool,
     /// a connection request was waiting at the last frame (a new one shows the window)
     pending_seen: bool,
+    /// the window was put above all others for a connection request (back once it is answered)
+    on_top: bool,
     /// A finger down on a remote screen (phones, see touch_gestures).
     touch: Option<Touch>,
     /// Phones: the soft keyboard is up for typing into a session (toolbar button).
@@ -360,6 +362,7 @@ impl App {
             minimize_once: std::env::args().any(|a| a == "--background"),
             hidden: false,
             pending_seen: false,
+            on_top: false,
             touch: None,
             soft_keyboard: false,
             touchpad,
@@ -2091,8 +2094,24 @@ impl App {
         let again = crate::platform::instance::SHOW.swap(false, SeqCst);
         #[cfg(not(windows))]
         let again = false;
-        if again || tray::SHOW.swap(false, SeqCst) || (new_request && (self.hidden || ctx.input(|i| i.viewport().minimized == Some(true)))) {
+        if again || tray::SHOW.swap(false, SeqCst) {
             self.show_window(ctx);
+        }
+        // Someone asks to connect: like AnyDesk's accept window, ManyDesk comes up above
+        // whatever the user works in (also when its window was only behind other apps),
+        // the taskbar button / Dock icon asks for attention, and a sound plays. Windows
+        // does not let a background app take the focus, so above-all-others is what shows it.
+        if new_request && !cfg!(mobile) {
+            self.show_window(ctx);
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
+            crate::platform::system::alert_sound();
+            self.on_top = true;
+        }
+        if !pending && self.on_top {
+            self.on_top = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Reset));
         }
         if self.hidden {
             // the icon's clicks arrive between frames: look for them now and then
