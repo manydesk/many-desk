@@ -18,6 +18,10 @@ pub static SHOW: AtomicBool = AtomicBool::new(false);
 /// before it tries again, instead of starting a copy every half second.
 pub const ALREADY_RUNNING: i32 = 75;
 
+/// The exit code of "Quit" in the tray icon's menu: the user ended ManyDesk, so the
+/// service leaves it ended until the session changes (sign-out, another user).
+pub const QUIT: i32 = 76;
+
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
