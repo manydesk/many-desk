@@ -676,8 +676,10 @@ impl Core {
             }
         }
         let now = Instant::now();
-        // someone is in: the display stays on (platform::hold_display)
-        crate::platform::hold_display(self.hosts.iter().any(|h| h.live_since.is_some()));
+        // a session is on, on either side: the computer and its display stay awake
+        // (platform::hold_display). The viewer's too: one who only watches touches nothing,
+        // and its idle timer put it to sleep in the middle of the session.
+        crate::platform::hold_display(self.hosts.iter().any(|h| h.live_since.is_some()) || self.tabs.iter().any(|t| t.state == TabState::Live));
         // Requests wait for the first rendezvous channel (e.g. right after start), or go
         // over the LAN alone to a computer that is there.
         for i in 0..self.tabs.len() {
