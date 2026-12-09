@@ -114,7 +114,8 @@ pub fn keep_responsive() {
 #[cfg(not(target_os = "macos"))]
 pub fn keep_responsive() {}
 
-/// While someone is connected here, the display stays on (as AnyDesk does). Left to its
+/// While a session is on (someone connected here, or this side views another computer),
+/// the computer does not sleep and the display stays on (as AnyDesk does). Left to its
 /// idle timer it went dark in the middle of a session: on macOS the capture then stops,
 /// the viewer sees a frozen picture, and the fresh stream when it woke was read as a slow
 /// link (resolution and frame rate fell for minutes). Called every frame; acts on changes.
@@ -176,5 +177,36 @@ fn display_hold(on: bool) {
     unsafe { SetThreadExecutionState(if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }) };
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(target_os = "android")]
+fn display_hold(on: bool) {
+    crate::android::keep_awake(on);
+}
+
+/// Linux: a logind inhibitor (no idle action, no suspend) held by a systemd-inhibit child
+/// for as long as the session lasts.
+#[cfg(target_os = "linux")]
+fn display_hold(on: bool) {
+    use std::cell::RefCell;
+    thread_local! { static CHILD: RefCell<Option<std::process::Child>> = const { RefCell::new(None) }; }
+    CHILD.with(|c| {
+        if let Some(mut child) = c.borrow_mut().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if on {
+            let child = std::process::Command::new("systemd-inhibit")
+                .args(["--what=idle:sleep", "--who=ManyDesk", "--why=A remote session is on", "--mode=block", "sleep", "infinity"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            match child {
+                Ok(ch) => *c.borrow_mut() = Some(ch),
+                Err(e) => eprintln!("[awake] systemd-inhibit: {e}"),
+            }
+        }
+    });
+}
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "android", target_os = "linux")))]
 fn display_hold(_on: bool) {}
