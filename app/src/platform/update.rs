@@ -21,6 +21,28 @@ pub struct Update {
     pub url: String,
     /// The release's SHA256SUMS, when it has one.
     pub sums: Option<String>,
+    /// This version is below the manifest's "min": ManyDesk may not be used until it updates.
+    pub required: bool,
+}
+
+/// The last check found this version below the minimum (see `Update::required`).
+static REQUIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// ManyDesk must update before it can be used again (its version is below the newest
+/// release's minimum, AnyDesk's "this version is no longer supported").
+pub fn required() -> bool {
+    REQUIRED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn set_required(on: bool) {
+    REQUIRED.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Is `current` below the manifest's "min" (the oldest version still allowed)?
+/// MANYDESK_UPDATE_MIN=<version> stands in for the manifest's (to try the required update).
+fn below_min(manifest: &Value, current: &str) -> bool {
+    let min = std::env::var("MANYDESK_UPDATE_MIN").ok().or_else(|| manifest["min"].as_str().map(str::to_string));
+    min.is_some_and(|m| newer(&m, current))
 }
 
 /// Windows: this copy was installed by the setup (an Uninstall.exe beside it), so it
@@ -117,7 +139,7 @@ pub fn pick(list: &Value, current: &str) -> Option<Update> {
             assets.iter().find(|a| want(a["name"].as_str().unwrap_or(""))).and_then(|a| a["browser_download_url"].as_str()).map(str::to_string)
         };
         let Some(url) = url_of(&is_ours) else { continue };
-        best = Some(Update { version, notes: r["body"].as_str().unwrap_or("").to_string(), url, sums: url_of(&|n| n == "SHA256SUMS") });
+        best = Some(Update { version, notes: r["body"].as_str().unwrap_or("").to_string(), url, sums: url_of(&|n| n == "SHA256SUMS"), required: false });
     }
     best
 }
@@ -131,7 +153,11 @@ pub async fn check(current: &str) -> Result<Option<Update>, String> {
     let c = client(20)?;
     match get_json(&c, &format!("https://api.github.com/repos/{REPO}/releases?per_page=20")).await {
         Ok(list) if list.is_array() => {
-            let u = pick(&list, current);
+            let mut u = pick(&list, current);
+            // the minimum lives in the newest release's manifest
+            if let Some(u) = u.as_mut() {
+                u.required = get_json(&c, MANIFEST_URL).await.is_ok_and(|m| below_min(&m, current));
+            }
             match &u {
                 Some(u) => eprintln!("[update] {current} -> {} available: {}", u.version, u.url),
                 None => eprintln!("[update] {current} is the newest for {}", asset_key()),
@@ -151,7 +177,7 @@ pub async fn check(current: &str) -> Result<Option<Update>, String> {
         return Err("no build for this platform".into());
     }
     let sums = url.rsplit_once('/').map(|(base, _)| format!("{base}/SHA256SUMS"));
-    Ok(Some(Update { version, notes: m["notes"].as_str().unwrap_or("").to_string(), url, sums }))
+    Ok(Some(Update { version, notes: m["notes"].as_str().unwrap_or("").to_string(), url, sums, required: below_min(&m, current) }))
 }
 
 /// The hash SHA256SUMS lists for `name` (lines of "<hex>  <name>", "*<name>" in binary mode).
@@ -491,6 +517,17 @@ mod tests {
         assert!(u.url.ends_with(&name("0.21.0")));
         assert!(u.sums.as_deref().unwrap().ends_with("v0.21.0/SHA256SUMS"));
         assert!(pick(&list, "0.21.0").is_none());
+    }
+
+    #[test]
+    fn a_version_below_the_minimum_must_update() {
+        let m = serde_json::json!({ "version": "0.40.0", "min": "0.31.6" });
+        assert!(below_min(&m, "0.31.5"));
+        assert!(below_min(&m, "0.9.0"));
+        assert!(!below_min(&m, "0.31.6"));
+        assert!(!below_min(&m, "0.32.0"));
+        // a manifest without one (older releases) forces nothing
+        assert!(!below_min(&serde_json::json!({ "version": "0.40.0" }), "0.1.0"));
     }
 
     #[test]

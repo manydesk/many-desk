@@ -1000,6 +1000,7 @@ impl Core {
                     Some("acl") => format!(" ({})", t("err.acl")),
                     Some("signin") => format!(" ({})", t("err.signin")),
                     Some("clock") => format!(" ({})", t("err.clock")),
+                    Some("outdated") => format!(" ({})", t("err.outdatedHost")),
                     Some(r) => format!(" ({})", r.chars().take(120).collect::<String>()),
                     None => String::new(),
                 };
@@ -1577,6 +1578,11 @@ impl Core {
                 let key_ok = self.store.acl_keys.get(&from).is_none_or(|k| idk.as_deref() == Some(k.as_str()));
                 if self.store.acl_enabled && (!self.store.acl.iter().any(|a| rv::normalize_id(a) == from) || !key_ok) {
                     self.send(&reply, &key, json!({ "t": "reject", "reason": "acl" }));
+                    return;
+                }
+                // This version is no longer supported: nobody gets in until it updates.
+                if crate::platform::update::required() {
+                    self.send(&reply, &key, json!({ "t": "reject", "reason": "outdated" }));
                     return;
                 }
                 let req = Request {

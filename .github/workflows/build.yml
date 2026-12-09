@@ -38,6 +38,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.v.outputs.version }}
+      min: ${{ steps.v.outputs.min }}
       release: ${{ steps.v.outputs.release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,6 +47,9 @@ jobs:
         run: |
           v="$(grep -m1 '^version' app/Cargo.toml | cut -d'"' -f2)"
           echo "version=$v" >> "$GITHUB_OUTPUT"
+          # below this a ManyDesk must update first (app/Cargo.toml [package.metadata.manydesk])
+          min="$(grep -m1 '^min-version' app/Cargo.toml | cut -d'"' -f2)"
+          echo "min=${min:-0.0.0}" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME, but app/Cargo.toml says $v"; exit 1; }
             echo "release=true" >> "$GITHUB_OUTPUT"
@@ -215,6 +219,7 @@ jobs:
       attestations: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      MIN_VERSION: ${{ needs.version.outputs.min }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -225,8 +230,8 @@ jobs:
           cd out
           sha256sum -- * > SHA256SUMS
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
-          jq -n --arg v "$VERSION" --arg b "$base" --arg n "https://github.com/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME" '{
-            version: $v, notes: $n,
+          jq -n --arg v "$VERSION" --arg m "$MIN_VERSION" --arg b "$base" --arg n "https://github.com/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME" '{
+            version: $v, min: $m, notes: $n,
             assets: {
               "mac-universal": "\($b)/ManyDesk-\($v)-mac-universal.dmg",
               "win-x64":       "\($b)/ManyDesk-\($v)-win-x64.exe",

@@ -1,10 +1,16 @@
 [package]
 name = "manydesk"
-version = "0.31.5"
+version = "0.31.6"
 edition = "2021"
 description = "ManyDesk — native remote desktop (egui UI, MDP transport)"
 license = "Apache-2.0"
 repository = "https://github.com/manydesk/many-desk"
+
+# A version below min-version must update before it can be used (AnyDesk's "this version is
+# no longer supported"): it goes into latest.json as "min" (.github/workflows/build.yml),
+# and every newer ManyDesk reads it there. Raise it when old versions should stop working.
+[package.metadata.manydesk]
+min-version = "0.0.0"
 
 [features]
 # Test hooks that lower a host's guard (MANYDESK_AUTOACCEPT and the like, see lib.rs

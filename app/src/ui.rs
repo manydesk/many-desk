@@ -191,7 +191,9 @@ async fn update_scheduler(slot: UpdateSlot) {
     let mut waited: Option<Instant> = None;
     loop {
         let auto = UPD_AUTO.load(SeqCst);
-        if auto && checked.is_none_or(|t| t.elapsed() > UPDATE_EVERY) {
+        // looked for also with automatic updates off: the main screen says a new version is
+        // there, and a version below the minimum must update
+        if checked.is_none_or(|t| t.elapsed() > UPDATE_EVERY) {
             checked = Some(Instant::now());
             run_check(slot.clone(), false).await;
         }
@@ -202,7 +204,7 @@ async fn update_scheduler(slot: UpdateSlot) {
             // by itself only where no prompt would come up (an installed Windows copy
             // without the service needs an administrator: then only when asked)
             let quiet_ok = crate::platform::update::quiet_install_possible();
-            if !INSTALLING.load(SeqCst) && !busy && (asked || (auto && quiet_ok && quiet >= UPDATE_QUIET)) {
+            if !INSTALLING.load(SeqCst) && !busy && (asked || (quiet_ok && (u.required || (auto && quiet >= UPDATE_QUIET)))) {
                 eprintln!("[update] installing {}: {}", u.version, if asked { "asked for".to_string() } else { format!("no session, window unused for {}s", quiet.as_secs()) });
                 install_update(u.clone(), slot.clone(), asked).await;
             } else if auto && !INSTALLING.load(SeqCst) && waited.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
@@ -225,6 +227,7 @@ async fn run_check(slot: UpdateSlot, manual: bool) {
     let msg = match crate::platform::update::check(&cur).await {
         Ok(Some(u)) => {
             let msg = (tf("start.found", &[("v", &u.version)]), Some(true));
+            crate::platform::update::set_required(u.required);
             *UPDATE.lock().unwrap() = Some(u);
             Some(msg)
         }
@@ -592,6 +595,7 @@ impl eframe::App for App {
         self.pointer_overlay(&ctx);
         self.privacy_cover(&ctx);
         self.act_dialog(&ctx);
+        self.required_update(&ctx);
         self.toasts(&ctx);
         #[cfg(mobile)]
         crate::phone::sync_keyboard(ctx.egui_wants_keyboard_input() || (self.soft_keyboard && active.is_some()));
@@ -1193,9 +1197,76 @@ impl App {
                 });
             ui.add_space(22.0);
         }
+        self.update_banner(ui);
         self.page_title(ui, "recent.title");
         self.recent_grid(ui);
         self.lan_list(ui);
+    }
+
+    /// A newer version is there: said on the main screen with an Update button (AnyDesk
+    /// shows it on its start page), not only in Settings.
+    fn update_banner(&mut self, ui: &mut Ui) {
+        let Some(v) = UPDATE.lock().unwrap().as_ref().map(|u| u.version.clone()) else { return };
+        let installing = INSTALLING.load(std::sync::atomic::Ordering::SeqCst);
+        egui::Frame::new()
+            .fill(th::ACCENT_SOFT)
+            .corner_radius(th::RADIUS)
+            .inner_margin(Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    self.icons.show(ui, "refresh", 18.0, th::ACCENT);
+                    ui.vertical(|ui| {
+                        ui.label(text(tf("start.found", &[("v", &v)]), 13.5, W::Semibold, th::TEXT));
+                        if self.core.store.autoupdate && crate::platform::update::quiet_install_possible() {
+                            ui.label(text(t("upd.bannerAuto"), 12.5, W::Regular, th::MUTED));
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if installing {
+                            ui.add(egui::Spinner::new().size(16.0).color(th::ACCENT));
+                        } else if th::btn(ui, &t("upd.install"), Btn::Primary).clicked() {
+                            self.do_update();
+                        }
+                    });
+                });
+            });
+        ui.add_space(22.0);
+    }
+
+    /// This version is below the minimum: nothing else can be used until it updates (open
+    /// sessions finish first; no new ones start, core.rs turns requests away meanwhile).
+    fn required_update(&mut self, ctx: &egui::Context) {
+        if !crate::platform::update::required() || self.busy() {
+            return;
+        }
+        let Some(v) = UPDATE.lock().unwrap().as_ref().map(|u| u.version.clone()) else { return };
+        let installing = INSTALLING.load(std::sync::atomic::Ordering::SeqCst);
+        let state = self.update.lock().unwrap().clone();
+        // no way out of it: no close button, clicks outside and Escape do nothing
+        dialog_modal(ctx, "required-update").show(ctx, |ui| {
+            ui.set_width(dialog_width(ctx, 420.0));
+            ui.horizontal(|ui| {
+                self.icons.show(ui, "refresh", 22.0, th::ACCENT);
+                th::h3(ui, &t("upd.requiredTitle"));
+            });
+            ui.add_space(8.0);
+            let cur = std::env::var("MANYDESK_UPDATE_CURRENT").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
+            ui.label(text(tf("upd.requiredText", &[("cur", &cur), ("v", &v)]), 13.5, W::Regular, th::TEXT));
+            if let Some((msg, _)) = state.filter(|s| installing || s.1 == Some(false)) {
+                ui.add_space(8.0);
+                ui.label(text(msg, 12.5, W::Regular, th::MUTED));
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if installing {
+                    ui.add(egui::Spinner::new().size(18.0).color(th::ACCENT));
+                } else if th::btn(ui, &t("upd.install"), Btn::Primary).clicked() {
+                    self.do_update();
+                }
+            });
+        });
     }
 
     /// ManyDesks heard on the local network (AnyDesk's Discovery): a click connects.

@@ -480,7 +480,11 @@
    "proxy.none": "Sistemdə proxy təyin olunmayıb — birbaşa qoşulur.",
    "proxy.offHint": "Hər şey birbaşa qoşulur, sistem proxy-si nəzərə alınmır.",
    "proxy.saved": "Saxlanıldı — yeni bağlantılara aiddir",
-   "st.proxy": "proxy"
+   "st.proxy": "proxy",
+   "upd.bannerAuto": "Açıq sessiya olmayanda ManyDesk onu özü quraşdıracaq.",
+   "upd.requiredTitle": "Yeniləmə tələb olunur",
+   "upd.requiredText": "ManyDesk-in bu versiyası ({cur}) artıq dəstəklənmir. İstifadəyə davam etmək üçün {v} versiyasına yeniləyin.",
+   "err.outdatedHost": "qarşı tərəfdəki ManyDesk yenilənməlidir"
   },
   "en": {
    "home": "Home",
@@ -956,7 +960,11 @@
    "proxy.none": "The system has no proxy set — connecting directly.",
    "proxy.offHint": "Everything connects directly; the system proxy is ignored.",
    "proxy.saved": "Saved — applies to new connections",
-   "st.proxy": "proxy"
+   "st.proxy": "proxy",
+   "upd.bannerAuto": "ManyDesk installs it by itself when no session is open.",
+   "upd.requiredTitle": "Update required",
+   "upd.requiredText": "This version of ManyDesk ({cur}) is no longer supported. Update to {v} to keep using it.",
+   "err.outdatedHost": "the other side's ManyDesk must be updated"
   },
   "ru": {
    "home": "Главная",
@@ -1432,7 +1440,11 @@
    "proxy.none": "В системе прокси не задан — подключение напрямую.",
    "proxy.offHint": "Всё подключается напрямую; системный прокси не используется.",
    "proxy.saved": "Сохранено — для новых подключений",
-   "st.proxy": "прокси"
+   "st.proxy": "прокси",
+   "upd.bannerAuto": "ManyDesk установит её сам, когда не будет открытых сеансов.",
+   "upd.requiredTitle": "Требуется обновление",
+   "upd.requiredText": "Эта версия ManyDesk ({cur}) больше не поддерживается. Обновитесь до {v}, чтобы продолжить работу.",
+   "err.outdatedHost": "ManyDesk на другой стороне нужно обновить"
   },
   "tr": {
    "home": "Ana sayfa",
@@ -1908,7 +1920,11 @@
    "proxy.none": "Sistemde proxy tanımlı değil — doğrudan bağlanılıyor.",
    "proxy.offHint": "Her şey doğrudan bağlanır; sistem proxy’si kullanılmaz.",
    "proxy.saved": "Kaydedildi — yeni bağlantılar için geçerli",
-   "st.proxy": "proxy"
+   "st.proxy": "proxy",
+   "upd.bannerAuto": "Açık oturum olmadığında ManyDesk bunu kendisi kurar.",
+   "upd.requiredTitle": "Güncelleme gerekli",
+   "upd.requiredText": "ManyDesk'in bu sürümü ({cur}) artık desteklenmiyor. Kullanmaya devam etmek için {v} sürümüne güncelleyin.",
+   "err.outdatedHost": "karşı taraftaki ManyDesk güncellenmeli"
   }
  }
 }
