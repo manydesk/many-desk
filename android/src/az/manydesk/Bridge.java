@@ -215,6 +215,31 @@ public final class Bridge {
     // ------------------------------------------------------------ requests ---
 
     /** A connection request while ManyDesk is out of sight: a notification that opens it. */
+    private static android.os.PowerManager.WakeLock awake;
+
+    /** A session is on (this phone shares its screen or views another): the screen stays on
+     *  and the phone does not sleep, also while ManyDesk is behind another app. */
+    @SuppressWarnings("deprecation")
+    public static synchronized void keepAwake(final boolean on) {
+        final MainActivity a = activity;
+        if (a == null) return;
+        a.runOnUiThread(() -> {
+            if (on) a.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            else a.getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        });
+        if (on && awake == null) {
+            android.os.PowerManager pm = a.getSystemService(android.os.PowerManager.class);
+            // FLAG_KEEP_SCREEN_ON holds only while ManyDesk is in front; a shared screen shows
+            // other apps, so a screen-bright wake lock keeps it on then too
+            awake = pm.newWakeLock(android.os.PowerManager.SCREEN_BRIGHT_WAKE_LOCK | android.os.PowerManager.ACQUIRE_CAUSES_WAKEUP, "ManyDesk:session");
+            awake.setReferenceCounted(false);
+            awake.acquire();
+        } else if (!on && awake != null) {
+            awake.release();
+            awake = null;
+        }
+    }
+
     public static void notifyRequest(final String name) {
         final MainActivity a = activity;
         if (a == null) return;

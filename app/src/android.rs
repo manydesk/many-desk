@@ -220,6 +220,11 @@ pub fn notify_request(name: Option<&str>) {
     });
 }
 
+/// A session is on (either side): the phone does not sleep and its screen stays on.
+pub fn keep_awake(on: bool) {
+    with_bridge(move |env, c| env.call_static_method(c, jni_str!("keepAwake"), jni_sig!("(Z)V"), &[JValue::Bool(on)]).ok().map(|_| ()));
+}
+
 /// Settings → Accessibility, where remote control of this phone is turned on.
 pub fn open_input_settings() {
     call_void!("openInputSettings");
