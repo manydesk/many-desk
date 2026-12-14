@@ -68,7 +68,7 @@ vt100 = "0.18"
 # "clipboard": egui's text fields, Copy/Paste events and copy_text use the system clipboard
 eframe = { version = "0.38", default-features = false, features = ["clipboard"] }
 arboard = { version = "3", default-features = false, features = ["image-data"] }
-xcap = "0.9"
+xcap = "0.10"
 rfd = "0.18"
 # Wake-on-LAN: this computer's network cards (lan.rs)
 mac_address = "1"
