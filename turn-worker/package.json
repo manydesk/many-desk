@@ -7,8 +7,11 @@
     "deploy": "cf deploy"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "^2.0.0-rc.4",
-    "cf": "1.0.0-rc.4",
-    "vite": "^8.3.8"
+    "@cloudflare/vite-plugin": "^2.2.3",
+    "cf": "^1.4.0",
+    "vite": "^8.4.6"
+  },
+  "overrides": {
+    "ws": "^8.23.4"
   }
 }
