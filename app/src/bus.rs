@@ -5,12 +5,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::Value;
 
+use crate::mdp::session::Chunk;
+
 pub type Emit = Arc<dyn Fn(&'static str, Value) + Send + Sync>;
 
 pub enum Msg {
     Event(&'static str, Value),
     /// binary file-transfer chunk for session `sid`
-    File(u32, Vec<u8>),
+    File(u32, Chunk),
+    /// what session `sid`'s file writer did (recv.rs)
+    Received(u32, crate::recv::Done),
 }
 
 static TX: OnceLock<Mutex<Sender<Msg>>> = OnceLock::new();
@@ -56,9 +60,16 @@ pub fn emit(name: &'static str, v: Value) {
     wake();
 }
 
-pub fn file(sid: u32, data: Vec<u8>) {
+pub fn file(sid: u32, data: Chunk) {
     if let Some(tx) = TX.get() {
         let _ = tx.lock().unwrap().send(Msg::File(sid, data));
+    }
+    wake();
+}
+
+pub fn received(sid: u32, done: crate::recv::Done) {
+    if let Some(tx) = TX.get() {
+        let _ = tx.lock().unwrap().send(Msg::Received(sid, done));
     }
     wake();
 }

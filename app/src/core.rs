@@ -36,8 +36,9 @@ use crate::media::camera::Camera;
 
 pub const MAX_HOST: usize = 5;
 /// Unattended password: at most this many wrong proofs within the window, across sessions.
-const AUTH_FAIL_MAX: usize = 10;
-const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// How long the requests of known devices are remembered (a signed one is good for
+/// ident::MAX_SKEW_MS either way): anyone who knows our ID can read and repeat them.
+const REPLAY_WINDOW: Duration = Duration::from_secs(25 * 60);
 const REQUEST_SECS: u64 = 60;
 const PRESENCE_EVERY: Duration = Duration::from_secs(45);
 /// Phones: the view asked for is at least this many pixels each way.
@@ -128,12 +129,9 @@ impl Chat {
     }
 }
 
-/// An incoming file being written to Downloads.
+/// The file now arriving over a session (recv.rs writes it).
 struct Incoming {
     id: String,
-    name: String,
-    file: std::fs::File,
-    path: PathBuf,
     /// a file manager batch (no toast per file)
     batch: Option<String>,
 }
@@ -192,6 +190,8 @@ struct ViewerHs {
     key: Key,
     host_peer: Option<String>,
     deadline: Instant,
+    /// the certificate the request committed to (rv::commitment); taken when the offer comes
+    identity: Option<crate::mdp::tls::Identity>,
 }
 
 pub struct Tab {
@@ -206,6 +206,8 @@ pub struct Tab {
     pub os: String,
     pub state: TabState,
     pub sas: String,
+    /// the other side is older and did not take part in the commitment: the code proves little
+    pub sas_weak: bool,
     hs: Option<ViewerHs>,
     /// what the host's identity key says (ident.rs), once its offer came; and the key
     pub ident: Option<crate::ident::Check>,
@@ -367,6 +369,9 @@ pub struct RemoteScreen {
 /// What the viewer's and the host's identity keys sign (ident.rs).
 const REQ_CTX: &str = "manydesk-req-v1";
 const OFFER_CTX: &str = "manydesk-offer-v1";
+/// The request again, with the viewer's commitment to its certificate (rv::commitment):
+/// "vc" and its signature "vsig". Apart from REQ_CTX, which older hosts check.
+const COMMIT_CTX: &str = "manydesk-req-v2";
 
 #[derive(Clone)]
 pub struct Request {
@@ -388,6 +393,9 @@ pub struct Request {
     /// the viewer's identity key, when it signed the request (ident.rs); None from
     /// ManyDesk before 0.26
     pub idk: Option<String>,
+    /// the viewer's commitment to its certificate, signed by `idk`; None from ManyDesk
+    /// before 0.31.7. With it, only the holder of `idk` can use this request.
+    commit: Option<String>,
 }
 
 impl Host {
@@ -420,6 +428,8 @@ pub struct Host {
     pub sid: Option<u32>,
     pub state: HostState,
     pub sas: String,
+    /// the viewer is older and committed to nothing: the code proves little
+    pub sas_weak: bool,
     pub chat: Chat,
     quality: Quality,
     src: (u32, u32),
@@ -502,7 +512,12 @@ pub struct Core {
     switch_close_tab: Option<u32>,
     /// failed unattended password proofs (when), across sessions: the 3 tries of one
     /// session must not reset by simply asking again
-    auth_fails: VecDeque<Instant>,
+    auth_fails: crate::auth::Limiter,
+    /// reply topics of known devices' requests and when they came (REPLAY_WINDOW)
+    known_reqs: VecDeque<(String, Instant)>,
+    /// by session: who writes the files it receives (recv.rs), and the batches that failed
+    writers: HashMap<u32, crate::recv::Writer>,
+    rx_failed: HashMap<(u32, String), String>,
     /// While the session view is drawn, closes wait here: the view holds the tab's index,
     /// and removing the tab under it panicked (index out of bounds) on Disconnect.
     hold_close: Option<Vec<u32>>,
@@ -572,7 +587,10 @@ impl Core {
             privacy_on: false,
             switch_offer: None,
             switch_close_tab: None,
-            auth_fails: VecDeque::new(),
+            auth_fails: Default::default(),
+            known_reqs: VecDeque::new(),
+            writers: HashMap::new(),
+            rx_failed: HashMap::new(),
             hold_close: None,
             tunnels: Vec::new(),
             next_tunnel: 0,
@@ -673,6 +691,7 @@ impl Core {
             match m {
                 Msg::Event(name, v) => self.on_event(name, v),
                 Msg::File(sid, data) => self.on_file_bytes(sid, data),
+                Msg::Received(sid, d) => self.on_received(sid, d),
             }
         }
         let now = Instant::now();
@@ -738,6 +757,12 @@ impl Core {
         if self.perms_checked.elapsed() > Duration::from_secs(3) {
             self.perms = perms::status();
             self.perms_checked = now;
+        }
+        // a session is over: its writer ends (and deletes a file that came only in part)
+        if !self.writers.is_empty() || !self.rx_failed.is_empty() {
+            let open = self.sessions.lock().unwrap();
+            self.writers.retain(|sid, _| open.contains_key(sid));
+            self.rx_failed.retain(|(sid, _), _| open.contains_key(sid));
         }
         self.update_stats();
         self.toasts.retain(|t| t.until > now);
@@ -901,6 +926,12 @@ impl Core {
             self.active = Some(t.key);
             return;
         }
+        // our certificate for this session: the request commits to it before we see the host's
+        let identity = match crate::mdp::tls::Identity::new() {
+            Ok(i) => i,
+            Err(e) => return self.toast(tf("conn.failed", &[("e", &e)]), true),
+        };
+        let commit = rv::commitment(&identity.fp);
         let key = self.next_id();
         let recent = self.store.recent.iter().find(|r| r.id == id);
         let label = recent.map(|r| r.label()).unwrap_or_else(|| rv::format_id(&id));
@@ -912,9 +943,10 @@ impl Core {
         // using our ID ("sts": send() sets "ts" again as it goes)
         let ts = rv::now_ms();
         let sig = crate::ident::sign(REQ_CTX, &[&id, &topic, &raw, &self.store.my_id, mode.as_str(), &ts.to_string()]);
+        let vsig = crate::ident::sign(COMMIT_CTX, &[&id, &topic, &raw, &self.store.my_id, mode.as_str(), &ts.to_string(), &commit]);
         let req = json!({
             "t": "req", "reply": topic, "k": raw, "name": self.name, "os": platform(), "from": self.store.my_id, "caps": ["mdp1", "cam1"], "mode": mode.as_str(),
-            "idk": crate::ident::public(), "sts": ts, "sig": sig,
+            "idk": crate::ident::public(), "sts": ts, "sig": sig, "vc": commit, "vsig": vsig,
         });
         self.tabs.push(Tab {
             outbox: Some(req),
@@ -926,9 +958,10 @@ impl Core {
             os: String::new(),
             state: TabState::Requesting,
             sas: String::new(),
+            sas_weak: false,
             ident: None,
             host_idk: None,
-            hs: Some(ViewerHs { topic, key: session_key, host_peer: None, deadline: Instant::now() + Duration::from_secs(75) }),
+            hs: Some(ViewerHs { topic, key: session_key, host_peer: None, deadline: Instant::now() + Duration::from_secs(75), identity: Some(identity) }),
             sid: None,
             feed: None,
             remote: Permissions::NONE,
@@ -1065,14 +1098,18 @@ impl Core {
                 };
                 let Ok(peer) = serde_json::from_value::<Peer>(offer["mdp"].clone()) else { return };
                 tab.state = TabState::Accepted;
-                let hs_key = tab.hs.as_ref().unwrap().key;
-                self.start_viewer(i, peer, reply, hs_key);
+                let hs = tab.hs.as_mut().unwrap();
+                let hs_key = hs.key;
+                let Some(identity) = hs.identity.take() else { return };
+                // "cm": the host holds us to the commitment in our request
+                let committed = msg["cm"].as_bool().unwrap_or(false);
+                self.start_viewer(i, peer, reply, hs_key, identity, committed);
             }
             _ => {}
         }
     }
 
-    fn start_viewer(&mut self, i: usize, peer: Peer, reply: String, hs_key: Key) {
+    fn start_viewer(&mut self, i: usize, peer: Peer, reply: String, hs_key: Key, identity: crate::mdp::tls::Identity, committed: bool) {
         let sid = self.next_id();
         let tab_key = self.tabs[i].key;
         let reg = self.sessions.clone();
@@ -1106,18 +1143,18 @@ impl Core {
                     }
                 }
             });
-            let (s, prep) = match Session::prepare(false, stun, turn, events, media).await {
+            let (s, prep) = match Session::prepare(false, identity, stun, turn, events, media).await {
                 Ok(x) => x,
                 Err(e) => return bus::emit("viewer:ready", json!({ "tab": tab_key, "error": e })),
             };
             reg.lock().unwrap().insert(sid, s.clone());
-            let sas = rv::security_code(&peer.fp, s.fingerprint());
+            let sas = if committed { rv::security_code_v2(&peer.fp, s.fingerprint()) } else { rv::security_code(&peer.fp, s.fingerprint()) };
             s.connect(peer);
             let answer = rv::encode_code(&json!({ "v": 1, "t": "answer", "mdp": { "cands": prep["cands"], "fp": prep["fp"], "token": "", "relay": prep["relay"] } }));
             let mut obj = json!({ "t": "answer", "code": answer, "ts": rv::now_ms() });
             obj["ts"] = json!(rv::now_ms());
             rv.publish(&reply, &rv::seal(&hs_key, &obj)).await;
-            bus::emit("viewer:ready", json!({ "tab": tab_key, "sas": sas }));
+            bus::emit("viewer:ready", json!({ "tab": tab_key, "sas": sas, "weak": !committed }));
         });
     }
 
@@ -1129,6 +1166,10 @@ impl Core {
             return;
         }
         self.tabs[i].sas = v["sas"].as_str().unwrap_or("").to_string();
+        self.tabs[i].sas_weak = v["weak"].as_bool().unwrap_or(false);
+        if std::env::var_os("MANYDESK_DEBUG").is_some() {
+            eprintln!("[sas] viewer {} (weak {})", self.tabs[i].sas, self.tabs[i].sas_weak);
+        }
         // Keep the handshake topic: the host may still reject or time out.
         if let Some(hs) = self.tabs[i].hs.as_mut() {
             hs.deadline = Instant::now() + Duration::from_secs(45);
@@ -1535,10 +1576,6 @@ impl Core {
                 if !is_hex64(&reply) || self.pending.as_ref().is_some_and(|r| r.reply == reply) || self.queue.iter().any(|r| r.reply == reply) {
                     return;
                 }
-                if self.hosts.len() + self.queue.len() + self.pending.is_some() as usize >= MAX_HOST {
-                    self.send(&reply, &key, json!({ "t": "busy" }));
-                    return;
-                }
                 let native = msg["caps"].as_array().is_some_and(|c| c.iter().any(|x| x == "mdp1"));
                 let cam = msg["caps"].as_array().is_some_and(|c| c.iter().any(|x| x == "cam1"));
                 let from = msg["from"].as_str().filter(|f| f.len() == 9 && f.chars().all(|c| c.is_ascii_digit())).unwrap_or("").to_string();
@@ -1562,6 +1599,31 @@ impl Core {
                         Some(k.to_ascii_lowercase())
                     }
                 };
+                // The certificate it will connect with, signed too: then a copy of this
+                // request is of no use to anyone but the holder of that key.
+                let commit = match (&idk, msg["vc"].as_str()) {
+                    (Some(k), Some(vc)) => {
+                        let ts = msg["sts"].as_i64().unwrap_or(0).to_string();
+                        let parts = [self.store.my_id.as_str(), reply.as_str(), msg["k"].as_str().unwrap_or(""), msg["from"].as_str().unwrap_or(""), msg["mode"].as_str().unwrap_or(""), &ts, vc];
+                        if !is_hex64(vc) || !crate::ident::verify(k, COMMIT_CTX, &parts, msg["vsig"].as_str().unwrap_or("")) {
+                            return;
+                        }
+                        Some(vc.to_string())
+                    }
+                    _ => None,
+                };
+                let known = commit.is_some() && idk.as_deref().is_some_and(|k| self.store.unattended.knows(k));
+                if known {
+                    self.known_reqs.retain(|(_, at)| at.elapsed() < REPLAY_WINDOW);
+                    if self.known_reqs.iter().any(|(r, _)| *r == reply) {
+                        return;
+                    }
+                    self.known_reqs.push_back((reply.clone(), Instant::now()));
+                }
+                if !self.make_room(known) {
+                    self.send(&reply, &key, json!({ "t": "busy" }));
+                    return;
+                }
                 if std::env::var_os("MANYDESK_DEBUG").is_some() {
                     eprintln!("[ident] request from {from}: {:?}", idk.as_deref().map(crate::ident::code));
                 }
@@ -1569,7 +1631,7 @@ impl Core {
                 // It is held to the identity key we know it by.
                 let known_ok = self.store.known_hosts.get(&from).is_none_or(|k| idk.as_deref() == Some(k.as_str()));
                 if native && known_ok && self.is_switch_request(&msg) {
-                    let req = Request { reply, key, peer: pubkey, name: msg["name"].as_str().map(|n| n.chars().take(60).collect()).unwrap_or_else(|| t("host.unknown")), os: os_name(msg["os"].as_str().unwrap_or("")).to_string(), from, native, cam, mode: SessMode::Desktop, host_key: None, at: Instant::now(), idk };
+                    let req = Request { reply, key, peer: pubkey, name: msg["name"].as_str().map(|n| n.chars().take(60).collect()).unwrap_or_else(|| t("host.unknown")), os: os_name(msg["os"].as_str().unwrap_or("")).to_string(), from, native, cam, mode: SessMode::Desktop, host_key: None, at: Instant::now(), idk, commit };
                     self.start_host(req, Permissions { restart: false, privacy: false, tunnel: false, ..Permissions::default() }, false);
                     return;
                 }
@@ -1598,12 +1660,14 @@ impl Core {
                     at: Instant::now(),
                     host_key: None,
                     idk,
+                    commit,
                 };
+                let locked = self.auth_locked(&req);
                 // Sign-in screen: nobody there may let anyone in, only the owner's unattended
                 // password can (the session waits for it, with no prompt).
                 if crate::signin() {
                     let un = &self.store.unattended;
-                    if native && un.enabled && !un.key.is_empty() && !self.auth_locked() {
+                    if native && un.enabled && !un.key.is_empty() && !locked {
                         self.start_host(req, Permissions::NONE, true);
                     } else {
                         let (reply, key) = (req.reply.clone(), req.key);
@@ -1615,7 +1679,7 @@ impl Core {
                 // Unattended access: start the session right away; it waits for the password
                 // while the prompt still lets someone at this computer accept.
                 let un = &self.store.unattended;
-                if native && un.enabled && !un.key.is_empty() && !self.auth_locked() {
+                if native && un.enabled && !un.key.is_empty() && !locked {
                     let req = self.queue.back().unwrap().clone();
                     let hk = self.start_host(req, Permissions::NONE, true);
                     self.queue.back_mut().unwrap().host_key = Some(hk);
@@ -1626,13 +1690,54 @@ impl Core {
         }
     }
 
-    /// Too many wrong unattended passwords lately (from any requester): no more sessions
-    /// wait for a password for a while; requests still reach the Accept prompt.
-    fn auth_locked(&mut self) -> bool {
-        while self.auth_fails.front().is_some_and(|t| t.elapsed() > AUTH_FAIL_WINDOW) {
-            self.auth_fails.pop_front();
+    /// Whose wrong passwords count with this request's: a device that got in before has a
+    /// count of its own, everyone else shares one (auth::Limiter).
+    fn known_key(&self, req: &Request) -> Option<String> {
+        req.commit.as_ref()?;
+        req.idk.clone().filter(|k| self.store.unattended.knows(k))
+    }
+
+    /// Too many wrong unattended passwords lately: no more sessions wait for a password for
+    /// a while; requests still reach the Accept prompt.
+    fn auth_locked(&mut self, req: &Request) -> bool {
+        let who = self.known_key(req);
+        self.auth_fails.locked(who.as_deref())
+    }
+
+    /// Whether one more request fits (MAX_HOST). When not, a known device takes the place
+    /// of a stranger who only waits: requests nobody answers must not keep the owner out.
+    fn make_room(&mut self, known: bool) -> bool {
+        // (a request whose session already waits for the password counts once, as that)
+        let waiting = self.queue.iter().chain(self.pending.as_ref()).filter(|r| r.host_key.is_none()).count();
+        if self.hosts.len() + waiting < MAX_HOST {
+            return true;
         }
-        self.auth_fails.len() >= AUTH_FAIL_MAX
+        if !known {
+            return false;
+        }
+        if let Some(i) = self.queue.iter().position(|r| r.host_key.is_none() && self.known_key(r).is_none()) {
+            if let Some(r) = self.queue.remove(i) {
+                self.send(&r.reply, &r.key, json!({ "t": "busy" }));
+            }
+            return true;
+        }
+        if let Some(k) = self.hosts.iter().find(|h| h.auth.is_some() && self.known_key(&h.req).is_none()).map(|h| h.key) {
+            self.queue.retain(|r| r.host_key != Some(k));
+            if self.pending.as_ref().is_some_and(|r| r.host_key == Some(k)) {
+                self.pending = None;
+            }
+            self.close_host(k, true);
+            self.show_next();
+            return true;
+        }
+        if self.pending.as_ref().is_some_and(|r| r.host_key.is_none() && self.known_key(r).is_none()) {
+            if let Some(r) = self.pending.take() {
+                self.send(&r.reply, &r.key, json!({ "t": "busy" }));
+            }
+            self.show_next();
+            return true;
+        }
+        false
     }
 
     fn show_next(&mut self) {
@@ -1716,7 +1821,11 @@ impl Core {
                 let obj = json!({ "t": "reject", "reason": e, "ts": rv::now_ms() });
                 (r.reply.clone(), rv::seal(&r.key, &obj))
             };
-            let (s, prep) = match Session::prepare(true, stun, relay_server(turn_cfg).await, events, media).await {
+            let prepared = match crate::mdp::tls::Identity::new() {
+                Ok(identity) => Session::prepare(true, identity, stun, relay_server(turn_cfg).await, events, media).await,
+                Err(e) => Err(e),
+            };
+            let (s, prep) = match prepared {
                 Ok(x) => x,
                 Err(e) => {
                     let (topic, content) = reject(e.clone());
@@ -1739,7 +1848,7 @@ impl Core {
             // signed: this ID's identity key vouches for this certificate (ident.rs), so a
             // viewer that knows the key cannot be answered by anyone else
             let sig = crate::ident::sign(OFFER_CTX, &[&my_id, &r.reply, &topic, prep["fp"].as_str().unwrap_or("")]);
-            let obj = json!({ "t": "offer", "code": code, "reply": topic, "name": name, "os": platform(), "ts": rv::now_ms(), "idk": crate::ident::public(), "sig": sig });
+            let obj = json!({ "t": "offer", "code": code, "reply": topic, "name": name, "os": platform(), "ts": rv::now_ms(), "idk": crate::ident::public(), "sig": sig, "cm": r.commit.is_some() });
             rv.publish(&r.reply, &rv::seal(&r.key, &obj)).await;
         });
         self.hosts.push(Host {
@@ -1756,6 +1865,7 @@ impl Core {
             sid: None,
             state: HostState::Starting,
             sas: String::new(),
+            sas_weak: false,
             chat: Chat::default(),
             quality: Quality::new(),
             src: (0, 0),
@@ -1813,7 +1923,22 @@ impl Core {
             return self.close_host(key, false);
         };
         let Some(s) = self.session(self.hosts[i].sid) else { return };
-        self.hosts[i].sas = rv::security_code(s.fingerprint(), &peer.fp);
+        match &self.hosts[i].req.commit {
+            // not the certificate its request committed to: someone in between
+            Some(c) if *c != rv::commitment(&peer.fp) => {
+                let key = self.hosts[i].key;
+                self.toast(t("err.badAnswer"), true);
+                return self.close_host(key, false);
+            }
+            Some(_) => self.hosts[i].sas = rv::security_code_v2(s.fingerprint(), &peer.fp),
+            None => {
+                self.hosts[i].sas = rv::security_code(s.fingerprint(), &peer.fp);
+                self.hosts[i].sas_weak = true;
+            }
+        }
+        if std::env::var_os("MANYDESK_DEBUG").is_some() {
+            eprintln!("[sas] host {} (weak {})", self.hosts[i].sas, self.hosts[i].sas_weak);
+        }
         s.connect(peer);
     }
 
@@ -2362,8 +2487,14 @@ impl Core {
                     // unattended access turned off since the session started: no password admits it
                     let ok = un.enabled && !un.key.is_empty() && crate::auth::verify(&un.key, totp, &nonce, &hfp, &vfp, m["proof"].as_str().unwrap_or(""));
                     if ok {
-                        let perms = un.perms;
-                        if !trusted && !un.totp.is_empty() && m["trust"].as_bool() == Some(true) && !from.is_empty() {
+                        let (perms, second) = (un.perms, !un.totp.is_empty());
+                        // from now on others' wrong passwords do not lock this device out
+                        if let Some(k) = self.hosts[i].req.idk.clone().filter(|_| self.hosts[i].req.commit.is_some()) {
+                            if self.store.unattended.learn(&k) {
+                                self.store.save();
+                            }
+                        }
+                        if !trusted && second && m["trust"].as_bool() == Some(true) && !from.is_empty() {
                             let token = crate::auth::new_trust_token();
                             let name = self.hosts[i].req.name.clone();
                             let idk = self.hosts[i].req.idk.clone().unwrap_or_default();
@@ -2379,7 +2510,8 @@ impl Core {
                         self.authorize(key, perms, true);
                         return;
                     }
-                    self.auth_fails.push_back(Instant::now());
+                    let who = self.known_key(&self.hosts[i].req);
+                    self.auth_fails.fail(who.as_deref());
                     let a = self.hosts[i].auth.as_mut().unwrap();
                     a.tries += 1;
                     let left = 3u8.saturating_sub(a.tries);
@@ -2516,21 +2648,31 @@ impl Core {
     pub fn send_files(&mut self, sid: Option<u32>, paths: Vec<PathBuf>) {
         let Some(s) = self.session(sid) else { return };
         crate::rt::spawn(async move {
+            let cancel = AtomicBool::new(false);
             for p in paths {
                 let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
-                let Ok(data) = tokio::fs::read(&p).await else { continue };
+                let Some((f, size)) = fm::open_file(&p).await else {
+                    bus::emit("toast", json!({ "text": format!("{name}: {}", tf("fm.skipped", &[("n", "1")])), "error": true }));
+                    continue;
+                };
                 let id = rv::random_topic()[..16].to_string();
-                let start = json!({ "t": "fstart", "id": id, "name": name, "size": data.len() }).to_string();
-                if s.send_text(true, &start).await.is_err() {
+                let _turn = s.file_turn().await;
+                if s.send_text(true, &json!({ "t": "fstart", "id": id, "name": name, "size": size }).to_string()).await.is_err() {
                     break;
                 }
-                for chunk in data.chunks(64 * 1024) {
-                    if s.send_file_bytes(chunk).await.is_err() {
-                        break;
+                match fm::send_contents(&s, f, &cancel, |_| {}).await {
+                    Ok(fm::Contents::Whole { size, sha }) => {
+                        let _ = s.send_text(true, &json!({ "t": "fend", "id": id, "size": size, "sha": sha }).to_string()).await;
+                        bus::emit("toast", json!({ "text": tf("file.sent", &[("who", ""), ("f", &name)]).trim_start_matches(": ").to_string() }));
                     }
+                    Ok(r) => {
+                        let _ = s.send_text(true, &json!({ "t": "fstop", "id": id }).to_string()).await;
+                        if let fm::Contents::Unreadable(e) = r {
+                            bus::emit("toast", json!({ "text": format!("{name}: {e}"), "error": true }));
+                        }
+                    }
+                    Err(_) => break,
                 }
-                let _ = s.send_text(true, &json!({ "t": "fend", "id": id }).to_string()).await;
-                bus::emit("toast", json!({ "text": tf("file.sent", &[("who", ""), ("f", &name)]).trim_start_matches(": ").to_string() }));
             }
         });
     }
@@ -2544,6 +2686,14 @@ impl Core {
 
     fn file_text(&mut self, sid: u32, text: &str) {
         let Ok(m) = serde_json::from_str::<Value>(text) else { return };
+        // a file we sent did not get there whole
+        if m["t"] == "fbad" {
+            if self.tabs.iter().any(|t| t.sid == Some(sid) && t.state == TabState::Live) || self.hosts.iter().any(|h| h.sid == Some(sid) && h.auth.is_none()) {
+                let cut = |k: &str| m[k].as_str().unwrap_or("").chars().take(120).collect::<String>();
+                self.toast(tf("file.notIn", &[("f", &cut("f")), ("e", &cut("e"))]), true);
+            }
+            return;
+        }
         // A host takes files only with the permission (clipboard pictures: see clip.rs).
         let clip = m["fm"].as_str().is_some_and(|b| b.starts_with("clip-"));
         if !clip && self.hosts.iter().any(|h| h.sid == Some(sid) && !h.perms.files) {
@@ -2553,41 +2703,109 @@ impl Core {
             self.fm_file_text(sid, &m);
             return;
         }
-        let mut done: Option<(String, PathBuf)> = None;
-        if let Some(slot) = self.incoming_of(sid) {
-            match m["t"].as_str() {
-                Some("fstart") => {
-                    let name = sanitize(m["name"].as_str().unwrap_or("file"));
-                    if let Ok((path, file)) = fm::create_unique(&store::downloads().join(&name)) {
-                        *slot = Some(Incoming { id: m["id"].as_str().unwrap_or("").into(), name, file, path, batch: None });
+        match m["t"].as_str() {
+            Some("fstart") => {
+                let name = sanitize(m["name"].as_str().unwrap_or("file"));
+                let id = m["id"].as_str().unwrap_or("").to_string();
+                match fm::create_unique(&store::downloads().join(&name)) {
+                    Ok((path, file)) => {
+                        self.writer(sid).open(json!({ "id": id, "name": name }).to_string(), path, file);
+                        self.set_incoming(sid, Some(Incoming { id, batch: None }));
+                    }
+                    Err(e) => {
+                        self.set_incoming(sid, None);
+                        self.file_failed(sid, &id, &name, &e.to_string());
                     }
                 }
-                Some("fend") => {
-                    if slot.as_ref().is_some_and(|i| m["id"] == i.id.as_str()) {
-                        let inc = slot.take().unwrap();
-                        done = Some((inc.name, inc.path));
-                    }
-                }
-                _ => {}
             }
-        }
-        if let Some((name, path)) = done {
-            self.toasts.push(Toast { text: tf("file.received", &[("who", ""), ("f", &name)]).trim_start_matches(": ").into(), error: false, until: Instant::now() + Duration::from_secs(10), path: Some(path) });
+            Some(end @ ("fend" | "fstop")) => {
+                let Some(slot) = self.incoming_of(sid) else { return };
+                if slot.as_ref().is_some_and(|i| i.batch.is_none() && m["id"] == i.id.as_str()) {
+                    *slot = None;
+                    if end == "fend" {
+                        self.writer(sid).end(&m);
+                    } else {
+                        self.writer(sid).abort();
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
-    fn on_file_bytes(&mut self, sid: u32, data: Vec<u8>) {
-        use std::io::Write;
-        let Some(Some(inc)) = self.incoming_of(sid) else { return };
-        if let Err(e) = inc.file.write_all(&data) {
-            eprintln!("[fm] write failed for {}: {e}", inc.path.display());
+    fn set_incoming(&mut self, sid: u32, inc: Option<Incoming>) {
+        if let Some(slot) = self.incoming_of(sid) {
+            *slot = inc;
         }
+    }
+
+    /// The thread that writes what session `sid` receives.
+    fn writer(&mut self, sid: u32) -> &crate::recv::Writer {
+        self.writers.entry(sid).or_insert_with(|| crate::recv::Writer::start(move |d| bus::received(sid, d)))
+    }
+
+    /// What the writer did (recv.rs). A file's tag says what it is for: {"fm": batch} or
+    /// {"id", "name"}.
+    fn on_received(&mut self, sid: u32, d: crate::recv::Done) {
+        use crate::recv::Done;
+        let parse = |tag: &str| serde_json::from_str::<Value>(tag).unwrap_or_default();
+        match d {
+            Done::Saved { tag, path } => {
+                if let Some(name) = parse(&tag)["name"].as_str() {
+                    self.toasts.push(Toast { text: tf("file.received", &[("who", ""), ("f", name)]).trim_start_matches(": ").into(), error: false, until: Instant::now() + Duration::from_secs(10), path: Some(path) });
+                }
+            }
+            Done::Failed { tag, error } => {
+                let tag = parse(&tag);
+                match tag["fm"].as_str() {
+                    Some(batch) => self.batch_failed(sid, batch, &error),
+                    None => self.file_failed(sid, tag["id"].as_str().unwrap_or(""), tag["name"].as_str().unwrap_or(""), &error),
+                }
+            }
+            Done::Mark(m) => self.fm_done(sid, &m),
+        }
+    }
+
+    /// A single file did not get here whole: both sides say so.
+    fn file_failed(&mut self, sid: u32, id: &str, name: &str, e: &str) {
+        eprintln!("[recv] {name}: {e}");
+        self.toast(tf("file.notIn", &[("f", name), ("e", e)]), true);
+        let Some(s) = self.session(Some(sid)) else { return };
+        let msg = json!({ "t": "fbad", "id": id, "f": name, "e": e }).to_string();
+        crate::rt::spawn(async move {
+            let _ = s.send_text(true, &msg).await;
+        });
+    }
+
+    /// Part of a batch could not be written: it fails as a whole, and its sender stops.
+    fn batch_failed(&mut self, sid: u32, batch: &str, e: &str) {
+        eprintln!("[recv] batch {batch}: {e}");
+        if self.rx_failed.insert((sid, batch.to_string()), e.to_string()).is_some() {
+            return;
+        }
+        let clip = batch.starts_with("clip-");
+        if let Some(i) = self.tabs.iter().position(|t| t.sid == Some(sid)) {
+            if let Some(tr) = self.tabs[i].fm.transfer(batch) {
+                tr.error = e.to_string();
+            }
+            if !clip {
+                return self.ctl(Some(sid), json!({ "t": "fcancel", "rid": batch }));
+            }
+        } else if !clip || batch.starts_with("clip-paste-") {
+            return self.ctl(Some(sid), json!({ "t": "ferr", "rid": batch, "e": e }));
+        }
+        self.toast(tf("file.notIn", &[("f", &t("perm.clipboard")), ("e", e)]), true);
+    }
+
+    fn on_file_bytes(&mut self, sid: u32, chunk: crate::mdp::session::Chunk) {
+        let Some(Some(inc)) = self.incoming_of(sid) else { return };
         let batch = inc.batch.clone();
         if let (Some(b), Some(tab)) = (batch, self.tabs.iter_mut().find(|t| t.sid == Some(sid))) {
             if let Some(tr) = tab.fm.transfer(&b) {
-                tr.done += data.len() as u64;
+                tr.done += chunk.data.len() as u64;
             }
         }
+        self.writer(sid).data(chunk);
     }
 
     /// A file manager copy arriving: downloads (viewer) or uploads (host).
@@ -2610,73 +2828,91 @@ impl Core {
                         tr.total = m["total"].as_u64().unwrap_or(tr.total);
                     }
                 }
-                let Some(slot) = self.incoming_of(sid) else { return };
-                *slot = None;
+                self.set_incoming(sid, None);
                 let rel = m["rel"].as_str().unwrap_or("");
                 let empty_dir = m["d"].as_bool().unwrap_or(false);
-                let Some(path) = base.and_then(|b| fm::target(&b, rel, empty_dir)) else { return };
-                if empty_dir {
-                    let _ = std::fs::create_dir_all(&path);
-                } else {
-                    match fm::create_unique(&path) {
-                        Ok((path, file)) => {
-                            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                            *slot = Some(Incoming { id: batch, name, file, path, batch: Some(m["fm"].as_str().unwrap_or("").into()) });
-                        }
-                        // not writable (a phone without storage access, say): the copy says so
-                        Err(e) => {
-                            eprintln!("[fm] cannot write {}: {e}", path.display());
-                            if let Some(tr) = tab.and_then(|i| self.tabs[i].fm.transfer(&batch)) {
-                                tr.error = e.to_string();
-                            }
-                        }
+                let Some(path) = base.and_then(|b| fm::target(&b, rel, empty_dir)) else {
+                    // (a clipboard batch this side does not take is ignored)
+                    if !clip {
+                        self.batch_failed(sid, &batch, &format!("{rel}: {}", std::io::Error::from(std::io::ErrorKind::InvalidFilename)));
                     }
+                    return;
+                };
+                let made = if empty_dir {
+                    std::fs::create_dir_all(&path)
+                } else {
+                    fm::create_unique(&path).map(|(path, file)| {
+                        self.writer(sid).open(json!({ "fm": batch }).to_string(), path, file);
+                        self.set_incoming(sid, Some(Incoming { id: batch.clone(), batch: Some(batch.clone()) }));
+                    })
+                };
+                // not writable (a phone without storage access, say): the copy says so
+                if let Err(e) = made {
+                    self.batch_failed(sid, &batch, &e.to_string());
                 }
             }
             Some("fend") => {
                 let Some(slot) = self.incoming_of(sid) else { return };
                 if slot.as_ref().is_some_and(|inc| inc.id == batch) {
-                    let inc = slot.take().unwrap();
+                    *slot = None;
                     if m["x"].as_bool().unwrap_or(false) {
-                        drop(inc.file);
-                        let _ = std::fs::remove_file(&inc.path);
+                        self.writer(sid).abort();
+                    } else {
+                        self.writer(sid).end(m);
                     }
                 }
             }
-            Some("fdone") => {
-                let (cancelled, e) = (m["x"].as_bool().unwrap_or(false), m["e"].as_str().unwrap_or("").to_string());
-                if clip {
-                    if !cancelled && e.is_empty() && self.clip_allowed(sid, &batch) {
-                        self.clip_received(sid, &batch);
-                    }
-                    return;
-                }
-                if let Some(i) = tab {
-                    let f = &mut self.tabs[i].fm;
-                    f.dests.remove(&batch);
-                    let mut dest = None;
-                    if let Some(tr) = f.transfer(&batch) {
-                        tr.finished = true;
-                        tr.cancelled = cancelled;
-                        if !e.is_empty() || tr.error.is_empty() {
-                            tr.error = e;
-                        }
-                        tr.done = tr.done.max(if cancelled { 0 } else { tr.total });
-                        dest = Some(tr.dest.clone());
-                    }
-                    if dest.is_some_and(|d| d == f.local.path) {
-                        let p = f.local.path.clone();
-                        f.list_local(&p);
-                    }
-                } else if let (Some(i), Some(dir)) = (host, m["dir"].as_str()) {
-                    if !cancelled && e.is_empty() {
-                        let who = self.hosts[i].req.name.clone();
-                        let dir = dir.to_string();
-                        self.toasts.push(Toast { text: tf("fm.hostPut", &[("who", &who), ("dir", &dir)]), error: false, until: Instant::now() + Duration::from_secs(10), path: Some(PathBuf::from(dir)) });
-                    }
-                }
-            }
+            // handled once the files before it are on the disk (fm_done)
+            Some("fdone") => self.writer(sid).mark(m.clone()),
             _ => {}
+        }
+    }
+
+    /// A batch is over, and everything that came of it written (or not: `rx_failed`).
+    fn fm_done(&mut self, sid: u32, m: &Value) {
+        let batch = m["fm"].as_str().unwrap_or("").to_string();
+        let tab = self.tabs.iter().position(|t| t.sid == Some(sid));
+        let host = self.hosts.iter().position(|h| h.sid == Some(sid));
+        let failed = self.rx_failed.remove(&(sid, batch.clone()));
+        let skipped = m["skip"].as_u64().unwrap_or(0);
+        let (cancelled, mut e) = (m["x"].as_bool().unwrap_or(false), m["e"].as_str().unwrap_or("").to_string());
+        if let Some(f) = failed {
+            e = f;
+        }
+        if batch.starts_with("clip-") {
+            if !cancelled && e.is_empty() && self.clip_allowed(sid, &batch) {
+                self.clip_received(sid, &batch);
+            }
+            return;
+        }
+        if let Some(i) = tab {
+            let f = &mut self.tabs[i].fm;
+            f.dests.remove(&batch);
+            let mut dest = None;
+            if let Some(tr) = f.transfer(&batch) {
+                tr.finished = true;
+                tr.cancelled = cancelled;
+                if e.is_empty() && !cancelled && skipped > 0 {
+                    e = tf("fm.skipped", &[("n", &skipped.to_string())]);
+                }
+                if !e.is_empty() || tr.error.is_empty() {
+                    tr.error = e;
+                }
+                if !cancelled && tr.error.is_empty() {
+                    tr.done = tr.done.max(tr.total);
+                }
+                dest = Some(tr.dest.clone());
+            }
+            if dest.is_some_and(|d| d == f.local.path) {
+                let p = f.local.path.clone();
+                f.list_local(&p);
+            }
+        } else if let (Some(i), Some(dir)) = (host, m["dir"].as_str()) {
+            if !cancelled && e.is_empty() {
+                let who = self.hosts[i].req.name.clone();
+                let dir = dir.to_string();
+                self.toasts.push(Toast { text: tf("fm.hostPut", &[("who", &who), ("dir", &dir)]), error: false, until: Instant::now() + Duration::from_secs(10), path: Some(PathBuf::from(dir)) });
+            }
         }
     }
 
@@ -2765,6 +3001,10 @@ impl Core {
                 if let Some(tr) = f.transfer(&rid) {
                     tr.finished = true;
                     tr.error = e;
+                    // an upload the host cannot write: no use sending the rest
+                    if let Some(c) = f.cancels.get(&rid) {
+                        c.store(true, Ordering::Relaxed);
+                    }
                 } else {
                     f.remote.loading = false;
                     f.remote.error = e;
@@ -2847,7 +3087,7 @@ impl Core {
                 bus::emit("fm:progress", json!({ "sid": sid, "id": id, "done": done, "total": total }));
             })
             .await;
-            bus::emit("fm:done", json!({ "sid": sid, "id": id, "x": matches!(r, Ok(false)), "e": r.err().unwrap_or_default() }));
+            bus::emit("fm:done", json!({ "sid": sid, "id": id, "x": r.as_ref().is_ok_and(|s| s.cancelled), "skip": r.as_ref().map_or(0, |s| s.skipped), "e": r.err().unwrap_or_default() }));
         });
     }
 
@@ -2865,7 +3105,13 @@ impl Core {
         }
         tr.finished = true;
         tr.cancelled = v["x"].as_bool().unwrap_or(false);
-        tr.error = v["e"].as_str().unwrap_or("").to_string();
+        // (the host may have said before that it could not write it)
+        if tr.error.is_empty() {
+            tr.error = match (v["e"].as_str().unwrap_or(""), v["skip"].as_u64().unwrap_or(0)) {
+                ("", n) if n > 0 && !tr.cancelled => tf("fm.skipped", &[("n", &n.to_string())]),
+                (e, _) => e.to_string(),
+            };
+        }
         let dest = tr.dest.clone();
         f.cancels.remove(id);
         if dest == f.remote.path {

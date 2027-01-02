@@ -40,6 +40,7 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       min: ${{ steps.v.outputs.min }}
       release: ${{ steps.v.outputs.release }}
+      signed: ${{ steps.v.outputs.signed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: v
@@ -50,6 +51,11 @@ jobs:
           # below this a ManyDesk must update first (app/Cargo.toml [package.metadata.manydesk])
           min="$(grep -m1 '^min-version' app/Cargo.toml | cut -d'"' -f2)"
           echo "min=${min:-0.0.0}" >> "$GITHUB_OUTPUT"
+          if grep -qE '^pub const RELEASE_KEY: &str = "[0-9a-f]{64}";' app/src/platform/update.rs; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME, but app/Cargo.toml says $v"; exit 1; }
             echo "release=true" >> "$GITHUB_OUTPUT"
@@ -256,5 +262,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # with a release key in the app, updates need its signature, which is not made here:
+          # the release stays a draft until scripts/sign-release.sh signs and publishes it
+          if [ "${{ needs.version.outputs.signed }}" = true ]; then how=--draft; else how=--latest; fi
           gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" \
-            --title "ManyDesk $VERSION" --generate-notes --verify-tag --latest
+            --title "ManyDesk $VERSION" --generate-notes --verify-tag "$how"

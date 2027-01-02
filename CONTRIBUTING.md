@@ -36,6 +36,7 @@ Most features involve two computers. Two copies can run on one machine with sepa
 - Open a pull request from a branch of your fork. CI builds and tests every platform; for outside contributors it starts once the maintainer approves the run.
 - The maintainer ([CODEOWNERS](.github/CODEOWNERS)) reviews, approves and merges. A push after the approval needs a new one, and review threads must be resolved.
 - Releases are cut by the maintainer: a `v<version>` tag on `main` builds and publishes every package. Only the maintainer can create, move or delete release tags.
+- Once `RELEASE_KEY` in `app/src/platform/update.rs` holds the release key's public half, the tag build leaves a draft release, and `scripts/sign-release.sh v<version>` checks, signs and publishes it. The secret half never goes to GitHub.
 
 ## Reporting bugs and security issues
 

@@ -3,6 +3,9 @@
 //   HMAC-SHA256(K, "manydesk-auth-v1" | nonce | host fp | viewer fp [| TOTP code])
 // so neither the password nor the code crosses the network, and a man in the middle who
 // swapped TLS certificates cannot produce a proof that matches the real host's view.
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use sha2::Sha256;
@@ -49,6 +52,41 @@ pub fn verify(key_hex: &str, totp: &str, nonce: &str, host_fp: &str, viewer_fp: 
     let Some(secret) = base32_decode(totp) else { return false };
     let now = crate::rv::now_ms() / 1000;
     [-30i64, 0, 30].iter().any(|d| ok(Some(totp_at(&secret, (now + d) as u64))))
+}
+
+// ---- wrong passwords ----
+
+/// Wrong passwords allowed per window, and the window.
+const FAIL_MAX: usize = 10;
+const FAIL_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// Counts wrong unattended passwords. Devices that proved the password before have a count
+/// of their own each (by identity key); everyone else shares one, since a stranger can make
+/// a new key for every try. So strangers guessing lock out strangers, not the owner.
+#[derive(Default)]
+pub struct Limiter(HashMap<String, VecDeque<Instant>>);
+
+impl Limiter {
+    /// `who`: the identity key of a known device, None for everyone else.
+    pub fn locked(&mut self, who: Option<&str>) -> bool {
+        self.locked_at(who, Instant::now())
+    }
+
+    pub fn fail(&mut self, who: Option<&str>) {
+        self.fail_at(who, Instant::now());
+    }
+
+    fn locked_at(&mut self, who: Option<&str>, now: Instant) -> bool {
+        let Some(q) = self.0.get_mut(who.unwrap_or("")) else { return false };
+        while q.front().is_some_and(|t| now.duration_since(*t) > FAIL_WINDOW) {
+            q.pop_front();
+        }
+        q.len() >= FAIL_MAX
+    }
+
+    fn fail_at(&mut self, who: Option<&str>, now: Instant) {
+        self.0.entry(who.unwrap_or("").to_string()).or_default().push_back(now);
+    }
 }
 
 // ---- trusted devices: a token the host gave out, proven like the password ----
@@ -133,6 +171,25 @@ pub fn base32_decode(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strangers_do_not_lock_out_known_devices() {
+        let (mut l, t0) = (Limiter::default(), Instant::now());
+        for _ in 0..FAIL_MAX {
+            assert!(!l.locked_at(None, t0));
+            l.fail_at(None, t0);
+        }
+        assert!(l.locked_at(None, t0));
+        assert!(!l.locked_at(Some("owner"), t0));
+        // a known device that guesses is stopped too, alone
+        for _ in 0..FAIL_MAX {
+            l.fail_at(Some("lost laptop"), t0);
+        }
+        assert!(l.locked_at(Some("lost laptop"), t0));
+        assert!(!l.locked_at(Some("owner"), t0));
+        // and it wears off
+        assert!(!l.locked_at(None, t0 + FAIL_WINDOW + Duration::from_secs(1)));
+    }
 
     #[test]
     fn totp_rfc6238_vector() {

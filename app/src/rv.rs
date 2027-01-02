@@ -131,12 +131,30 @@ pub fn decode_code(code: &str) -> Option<Value> {
     (v["v"] == 1 && (v.get("sdp").is_some() || v.get("mdp").is_some())).then_some(v)
 }
 
-/// The six-digit security code both sides show, from the two certificate fingerprints.
+/// The six-digit security code with a ManyDesk before 0.31.7, which commits to nothing
+/// (see `security_code_v2`): shown in amber, it proves little.
 pub fn security_code(a: &str, b: &str) -> String {
     let mut parts = [a, b];
     parts.sort();
     let h = Sha256::digest(parts.join("|").as_bytes());
     let n = ((h[0] as u32) << 16 | (h[1] as u32) << 8 | h[2] as u32) % 1_000_000;
+    let s = format!("{n:06}");
+    format!("{} {}", &s[..3], &s[3..])
+}
+
+/// What a viewer says about its certificate in the request, before it has seen the host's:
+/// only the hash, so the host can later check that the certificate was chosen by then.
+pub fn commitment(fp: &str) -> String {
+    hex::encode(Sha256::digest(format!("manydesk-commit-v1|{}", fp.to_lowercase()).as_bytes()))
+}
+
+/// The security code when the viewer committed to its certificate first (`commitment`).
+/// Six digits are few: someone in the middle who sees both certificates could make up
+/// ones of their own until both screens show the same number. With the commitment each of
+/// theirs is fixed before they learn the one it is combined with: one guess per session.
+pub fn security_code_v2(host: &str, viewer: &str) -> String {
+    let h = Sha256::digest(format!("manydesk-sas-v2|{}|{}", host.to_lowercase(), viewer.to_lowercase()).as_bytes());
+    let n = u64::from_be_bytes(h[..8].try_into().unwrap()) % 1_000_000;
     let s = format!("{n:06}");
     format!("{} {}", &s[..3], &s[3..])
 }
@@ -180,6 +198,19 @@ mod tests {
         assert_eq!(import_session_key(&b64).unwrap(), k);
         let v = serde_json::json!({ "t": "req", "x": 1 });
         assert_eq!(open(&k, &seal(&k, &v)).unwrap(), v);
+    }
+
+    #[test]
+    fn security_code_needs_the_committed_certificate() {
+        let (h, v, other) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32));
+        assert_eq!(commitment(&v), commitment(&v.to_uppercase()));
+        assert_ne!(commitment(&v), commitment(&other));
+        let c = security_code_v2(&h, &v);
+        assert_eq!(c.len(), 7);
+        assert_eq!(c, security_code_v2(&h, &v));
+        // roles count, and it is not the older code
+        assert_ne!(c, security_code_v2(&v, &h));
+        assert_ne!(c, security_code(&h, &v));
     }
 
     #[test]

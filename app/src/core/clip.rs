@@ -416,7 +416,7 @@ impl Core {
             if let Err(e) = &r {
                 bus::emit("toast", json!({ "text": e, "error": true }));
             }
-            bus::emit("fm:done", json!({ "sid": sid, "id": batch, "x": matches!(r, Ok(false)), "e": r.err().unwrap_or_default() }));
+            bus::emit("fm:done", json!({ "sid": sid, "id": batch, "x": r.as_ref().is_ok_and(|s| s.cancelled), "skip": r.as_ref().map_or(0, |s| s.skipped), "e": r.err().unwrap_or_default() }));
         });
         true
     }
