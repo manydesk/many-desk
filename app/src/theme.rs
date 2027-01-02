@@ -260,7 +260,7 @@ impl Icons {
             return Some(t.clone());
         }
         let svg = format!("{}{}</svg>", crate::sprite::SVG_HEAD, crate::sprite::inner(name));
-        let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).ok()?;
+        let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default()).ok()?;
         let mut pix = resvg::tiny_skia::Pixmap::new(px, px)?;
         let s = px as f32 / 24.0;
         resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(s, s), &mut pix.as_mut());
