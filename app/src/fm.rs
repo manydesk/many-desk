@@ -10,8 +10,10 @@
 //
 // Requests and answers go over the control stream; the copies themselves over the file
 // stream, either way, one file at a time (Session::file_turn):
-//   "fstart" {fm: batch, dir, rel, size, total, d} + chunks + "fend" {fm, x: cancelled}, then
-//   "fdone" {fm, x, e} when the batch is over. `dir` is the target folder for uploads
+//   "fstart" {fm: batch, dir, rel, size, total, d} + chunks + "fend" {fm, x: cancelled, size,
+//   sha}, then "fdone" {fm, x, e, skip: unreadable} when the batch is over. The receiver
+//   checks size and SHA-256 (recv.rs); what it cannot write it reports with "ferr" {rid: batch}.
+//   `dir` is the target folder for uploads
 //   (downloads land where the viewer asked); `d` marks an empty folder (no chunks).
 //
 // Every path the other side names for writing is checked to stay inside its folder.
@@ -23,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
 use crate::mdp::Session;
@@ -173,69 +176,113 @@ pub fn summary(paths: &[String], many: impl Fn(usize) -> String) -> String {
     }
 }
 
+/// How a batch ended.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Sent {
+    pub cancelled: bool,
+    /// files and folders that could not be read, and so were not copied
+    pub skipped: usize,
+}
+
 /// Sends `paths` (folders recursively) as batch `batch` over the file stream, into `dir`
 /// on the other side (None: the other side knows where the batch goes), then "fdone".
 /// `progress(done, total)` is called every ~150 ms and at the end.
-pub async fn send_batch(s: Arc<Session>, paths: Vec<PathBuf>, batch: String, dir: Option<String>, cancel: Arc<AtomicBool>, progress: impl Fn(u64, u64)) -> Result<bool, String> {
-    let items = tokio::task::spawn_blocking(move || walk(&paths)).await.map_err(|e| e.to_string())?;
-    let total: u64 = items.iter().filter(|i| !i.2).filter_map(|i| std::fs::metadata(&i.0).ok()).map(|m| m.len()).sum();
+pub async fn send_batch(s: Arc<Session>, paths: Vec<PathBuf>, batch: String, dir: Option<String>, cancel: Arc<AtomicBool>, progress: impl Fn(u64, u64)) -> Result<Sent, String> {
+    let (items, total) = tokio::task::spawn_blocking(move || {
+        let items = walk(&paths);
+        let total: u64 = items.iter().filter(|i| !i.2).filter_map(|i| std::fs::metadata(&i.0).ok()).filter(|m| m.is_file()).map(|m| m.len()).sum();
+        (items, total)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     let r = send_items(&s, items, &batch, dir.as_deref(), total, &cancel, &progress).await;
-    let cancelled = matches!(r, Ok(false));
+    let sent = r.as_ref().copied().unwrap_or_default();
     let e = r.as_ref().err().cloned().unwrap_or_default();
-    let _ = s.send_text(true, &json!({ "t": "fdone", "fm": batch, "dir": dir, "x": cancelled, "e": e }).to_string()).await;
+    let _ = s.send_text(true, &json!({ "t": "fdone", "fm": batch, "dir": dir, "x": sent.cancelled, "e": e, "skip": sent.skipped }).to_string()).await;
     r
 }
 
-async fn send_items(s: &Session, items: Vec<(PathBuf, String, bool)>, batch: &str, dir: Option<&str>, total: u64, cancel: &AtomicBool, progress: &impl Fn(u64, u64)) -> Result<bool, String> {
+async fn send_items(s: &Session, items: Vec<(PathBuf, String, bool)>, batch: &str, dir: Option<&str>, total: u64, cancel: &AtomicBool, progress: &impl Fn(u64, u64)) -> Result<Sent, String> {
+    let mut sent = Sent::default();
     let mut done = 0u64;
     let mut last = Instant::now();
-    let mut buf = vec![0u8; 256 * 1024];
     for (path, rel, empty_dir) in items {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(false);
+            return Ok(Sent { cancelled: true, ..sent });
         }
         let _turn = s.file_turn().await;
         if empty_dir {
             s.send_text(true, &json!({ "t": "fstart", "fm": batch, "id": batch, "dir": dir, "rel": rel, "d": true, "total": total }).to_string()).await?;
             continue;
         }
-        // unreadable files are skipped
-        let Ok(mut f) = tokio::fs::File::open(&path).await else { continue };
-        let size = f.metadata().await.map(|m| m.len()).unwrap_or(0);
+        let Some((f, size)) = open_file(&path).await else {
+            eprintln!("[fm] cannot read {}: skipped", path.display());
+            sent.skipped += 1;
+            continue;
+        };
         s.send_text(true, &json!({ "t": "fstart", "fm": batch, "id": batch, "dir": dir, "rel": rel, "size": size, "total": total }).to_string()).await?;
-        let mut failed = None;
-        let mut stopped = false;
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                stopped = true;
-                break;
-            }
-            let n = match f.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    failed = Some(e.to_string());
-                    break;
-                }
-            };
-            s.send_file_bytes(&buf[..n]).await?;
-            done += n as u64;
+        let r = send_contents(s, f, cancel, |n| {
+            done += n;
             if last.elapsed() > Duration::from_millis(150) {
                 last = Instant::now();
                 progress(done, total);
             }
-        }
+        })
+        .await?;
         // "x": the receiver drops the partial file
-        s.send_text(true, &json!({ "t": "fend", "fm": batch, "id": batch, "x": stopped || failed.is_some() }).to_string()).await?;
-        if let Some(e) = failed {
-            return Err(e);
-        }
-        if stopped {
-            return Ok(false);
+        let end = match &r {
+            Contents::Whole { size, sha } => json!({ "t": "fend", "fm": batch, "id": batch, "x": false, "size": size, "sha": sha }),
+            _ => json!({ "t": "fend", "fm": batch, "id": batch, "x": true }),
+        };
+        s.send_text(true, &end.to_string()).await?;
+        match r {
+            Contents::Whole { .. } => {}
+            Contents::Stopped => return Ok(Sent { cancelled: true, ..sent }),
+            Contents::Unreadable(e) => return Err(e),
         }
     }
     progress(done, total);
-    Ok(true)
+    Ok(sent)
+}
+
+/// A regular file that can be read, and its size.
+pub async fn open_file(path: &Path) -> Option<(tokio::fs::File, u64)> {
+    // (looked at first: opening a pipe would wait for its other end)
+    if !tokio::fs::metadata(path).await.ok()?.is_file() {
+        return None;
+    }
+    let f = tokio::fs::File::open(path).await.ok()?;
+    let size = f.metadata().await.ok()?.len();
+    Some((f, size))
+}
+
+/// How sending one file's bytes ended.
+pub enum Contents {
+    /// all of it: what was sent, for the receiver to check (recv.rs)
+    Whole { size: u64, sha: String },
+    Stopped,
+    Unreadable(String),
+}
+
+/// A file's bytes over the file stream, a piece at a time; `on(n)` after each. Err: the
+/// session is gone.
+pub async fn send_contents(s: &Session, mut f: tokio::fs::File, cancel: &AtomicBool, mut on: impl FnMut(u64)) -> Result<Contents, String> {
+    let mut buf = vec![0u8; 256 * 1024];
+    let (mut size, mut sha) = (0u64, Sha256::new());
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(Contents::Stopped);
+        }
+        let n = match f.read(&mut buf).await {
+            Ok(0) => return Ok(Contents::Whole { size, sha: hex::encode(sha.finalize()) }),
+            Ok(n) => n,
+            Err(e) => return Ok(Contents::Unreadable(e.to_string())),
+        };
+        sha.update(&buf[..n]);
+        size += n as u64;
+        s.send_file_bytes(&buf[..n]).await?;
+        on(n as u64);
+    }
 }
 
 /// Where a received entry goes: `rel` under `base` (None if it tries to leave it).
@@ -374,7 +421,12 @@ pub fn walk(paths: &[PathBuf]) -> Vec<(PathBuf, String, bool)> {
         }
         match std::fs::symlink_metadata(p) {
             Ok(md) if md.is_dir() => {
-                let mut kids: Vec<_> = std::fs::read_dir(p).map(|r| r.filter_map(|e| e.ok()).collect()).unwrap_or_default();
+                // a folder that cannot be read is listed like a file: sending counts it as skipped
+                let Ok(rd) = std::fs::read_dir(p) else {
+                    out.push((p.to_path_buf(), rel, false));
+                    return;
+                };
+                let mut kids: Vec<_> = rd.filter_map(|e| e.ok()).collect();
                 if kids.is_empty() {
                     out.push((p.to_path_buf(), rel, true));
                     return;

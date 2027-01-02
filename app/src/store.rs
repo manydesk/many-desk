@@ -85,6 +85,28 @@ pub struct Unattended {
     pub perms: Permissions,
     /// devices that passed the TOTP code once and need only the password since
     pub trusted: Vec<Trusted>,
+    /// identity keys (ident.rs) of devices that proved this password: wrong passwords from
+    /// anyone else do not lock them out (auth::Limiter). Cleared with a new password.
+    pub known: Vec<String>,
+}
+
+impl Unattended {
+    /// A device that got in with the password before.
+    pub fn knows(&self, idk: &str) -> bool {
+        self.known.iter().any(|k| k == idk) || self.trusted.iter().any(|d| !d.idk.is_empty() && d.idk == idk)
+    }
+
+    /// Remembers one (the oldest goes); true when it is new.
+    pub fn learn(&mut self, idk: &str) -> bool {
+        if self.known.iter().any(|k| k == idk) {
+            return false;
+        }
+        self.known.push(idk.to_string());
+        if self.known.len() > MAX_TRUSTED {
+            self.known.remove(0);
+        }
+        true
+    }
 }
 
 /// A trusted device (AnyDesk/RustDesk: "trust this device" after the second factor).

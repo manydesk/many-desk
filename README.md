@@ -49,7 +49,7 @@ It is a single native application written in Rust, with one code base for every 
 
 ## Download
 
-Get the latest version from the [**Releases**](https://github.com/manydesk/many-desk/releases/latest) page. After that, ManyDesk updates itself: it looks at this release list on start and every 6 hours, checks the download against the release's SHA256SUMS, and installs it when no session is open and the computer has been left alone for two minutes, then restarts. On macOS the new app must be signed by the same certificate, so Screen Recording and Accessibility stay granted. Updates can be turned off in Settings.
+Get the latest version from the [**Releases**](https://github.com/manydesk/many-desk/releases/latest) page. After that, ManyDesk updates itself: it looks at this release list on start and every 6 hours, checks the download against the release's SHA256SUMS (a release without them is not installed), and installs it when no session is open and the computer has been left alone for two minutes, then restarts. On macOS the new app must be signed by the same certificate, so Screen Recording and Accessibility stay granted. Updates can be turned off in Settings.
 
 | Platform | Package | Requirements |
 |---|---|---|
@@ -118,8 +118,8 @@ Quality adapts per viewer: resolution follows the viewer's window, and frame rat
 ## Security
 
 - **End-to-end encryption.** Each side generates a certificate per session. Fingerprints travel inside the encrypted rendezvous, and QUIC accepts exactly those certificates in both directions.
-- **Verification.** The 6-digit security code is derived from both certificates. Matching codes on both screens rule out a man in the middle.
-- **Authentication.** The unattended-access password never crosses the network. The host stores only a PBKDF2-SHA256 key, and the viewer proves knowledge with an HMAC over a fresh nonce bound to both certificates (plus the TOTP code when enabled). Three failed attempts close the connection.
+- **Verification.** The 6-digit security code is derived from both certificates, and the viewer commits to its own before it sees the host's. Someone in the middle therefore gets one guess in a million per session, not as many as they can compute. The code is shown in amber when the other side runs a version before 0.31.7, which does not take part in this.
+- **Authentication.** The unattended-access password never crosses the network. The host stores only a PBKDF2-SHA256 key, and the viewer proves knowledge with an HMAC over a fresh nonce bound to both certificates (plus the TOTP code when enabled). Three failed attempts close the connection; ten within 15 minutes pause password access for everyone who has not used the password before, while devices that have keep a count of their own.
 - **Least privilege.** Every capability — control, clipboard, files, audio, camera, terminal, restart, privacy mode, tunnels — is a separate permission the host grants per viewer and can revoke at any time.
 - **Relays see nothing.** Rendezvous networks and TURN relays only carry encrypted traffic.
 

@@ -1695,6 +1695,7 @@ impl App {
                     let un = &mut self.core.store.unattended;
                     un.key = hex::encode(crate::auth::derive(&a, &salt));
                     un.salt = salt;
+                    un.known.clear();
                     un.enabled = true;
                     self.core.store.save();
                     self.core.toast(t("un.saved"), false);
@@ -2676,7 +2677,7 @@ impl App {
             TabState::Waiting => (t("req.waiting"), false),
             _ => (t("req.accepted"), false),
         };
-        let (title, sas) = (rv::format_id(&tab.peer_id), tab.sas.clone());
+        let (title, sas, sas_weak) = (rv::format_id(&tab.peer_id), tab.sas.clone(), tab.sas_weak);
         // the identity key changed (ident.rs): its new code, and a way to accept it
         let mismatch = tab.ident == Some(crate::ident::Check::Mismatch);
         let new_code = tab.host_idk.as_deref().map(crate::ident::code);
@@ -2701,7 +2702,10 @@ impl App {
                         if !sas.is_empty() {
                             ui.add_space(10.0);
                             ui.label(text(t("sas"), 12.5, W::Regular, th::MUTED));
-                            ui.label(mono(&sas, 18.0, W::Semibold, th::OK, 1.5));
+                            let code = ui.label(mono(&sas, 18.0, W::Semibold, if sas_weak { th::WARN } else { th::OK }, 1.5));
+                            if sas_weak {
+                                code.on_hover_text(t("tt.sasOld"));
+                            }
                         }
                         if mismatch {
                             ui.add_space(10.0);
@@ -2813,7 +2817,7 @@ impl App {
         let Some(tab) = self.core.tabs.iter().find(|t| t.key == key) else { return };
         let (label, sas, stats, os, control, quality, live) =
             (tab.label.clone(), tab.sas.clone(), tab.stats.clone(), crate::core::os_name(&tab.os).to_string(), tab.remote.control, tab.quality, tab.state == TabState::Live);
-        let (ident, idcode) = (tab.ident, tab.host_idk.as_deref().map(crate::ident::code).unwrap_or_default());
+        let (ident, sas_weak, idcode) = (tab.ident, tab.sas_weak, tab.host_idk.as_deref().map(crate::ident::code).unwrap_or_default());
         let (mic_on, remote_mic, unread, chat_open) = (tab.mic.is_some(), tab.remote_mic, tab.chat.unread, tab.chat.open);
         let cam_on = tab.cams.mine.is_some();
         let (screens, cur_screen, view) = (tab.screens.clone(), tab.screen, tab.view);
@@ -2841,6 +2845,8 @@ impl App {
                 // that does not sign, so only the code above tells it is the right one
                 let (fg, bg, tip) = match ident {
                     Some(crate::ident::Check::Unverified) => (th::WARN, th::mix(th::WARN, th::SURFACE, 0.12), t("tt.unverified")),
+                    // an older ManyDesk took no part in the commitment (rv::security_code_v2)
+                    _ if sas_weak => (th::WARN, th::mix(th::WARN, th::SURFACE, 0.12), t("tt.sasOld")),
                     _ => (th::OK, th::OK_SOFT, format!("{}\n{}", t("tt.sas"), tf("tt.verified", &[("code", &idcode)]))),
                 };
                 pill(ui, th::mono(12.5, W::Semibold), 1.0, &sas, fg, bg).on_hover_text(tip);
@@ -4446,7 +4452,7 @@ impl App {
                 let live = h.state == HostState::Live;
                 let collapsed = self.collapsed.contains(&key);
                 let chat_active = self.host_chat == Some(key);
-                let (name, from, sas, stats, remote_mic, unread, mic_on) = (h.req.name.clone(), h.req.from.clone(), h.sas.clone(), h.stats.clone(), h.remote_mic, h.chat.unread, h.mic.is_some());
+                let (name, from, sas, sas_weak, stats, remote_mic, unread, mic_on) = (h.req.name.clone(), h.req.from.clone(), h.sas.clone(), h.sas_weak, h.stats.clone(), h.remote_mic, h.chat.unread, h.mic.is_some());
                 let (cam_on, can_cam) = (h.cams.mine.is_some(), h.req.cam);
                 let mut perms = h.perms;
                 let waiting = h.auth.is_some();
@@ -4472,7 +4478,10 @@ impl App {
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
                                 ui.label(text(t("sas"), 12.5, W::Regular, th::MUTED));
-                                ui.label(mono(if sas.is_empty() { "— —".into() } else { sas.clone() }, 18.0, W::Semibold, th::OK, 1.5));
+                                let code = ui.label(mono(if sas.is_empty() { "— —".into() } else { sas.clone() }, 18.0, W::Semibold, if sas_weak { th::WARN } else { th::OK }, 1.5));
+                                if sas_weak {
+                                    code.on_hover_text(t("tt.sasOld"));
+                                }
                             });
                             ui.add_space(8.0);
                             if !waiting && perm_toggles(ui, &self.icons, &mut perms) {

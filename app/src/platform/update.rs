@@ -13,6 +13,12 @@ pub const REPO: &str = "manydesk/many-desk";
 /// manifest (.github/workflows/build.yml), and this address always leads to the newest.
 pub const MANIFEST_URL: &str = "https://github.com/manydesk/many-desk/releases/latest/download/latest.json";
 
+/// The public half of the release key (relsign.rs, scripts/sign-release.sh): with one here, an
+/// update's SHA256SUMS must carry its signature (SHA256SUMS.sig) or nothing is installed.
+/// Empty: not in use yet. The workflow reads this line too: with a key, it leaves the release a
+/// draft for the maintainer to sign.
+pub const RELEASE_KEY: &str = "";
+
 #[derive(Clone)]
 pub struct Update {
     pub version: String,
@@ -188,6 +194,22 @@ fn sum_for(sums: &str, name: &str) -> Option<String> {
     })
 }
 
+/// Whether the release key, when there is one, signed these sums.
+fn signed(key: &str, sums: &str, sig: Option<&str>) -> Result<(), String> {
+    match sig {
+        _ if key.is_empty() => Ok(()),
+        Some(sig) if crate::relsign::verify(key, sums.as_bytes(), sig) => Ok(()),
+        Some(_) => Err("SHA256SUMS: the signature is not ManyDesk's, not installed".into()),
+        None => Err("SHA256SUMS is not signed, not installed".into()),
+    }
+}
+
+/// A package of another version under this one's name is refused: the sums of an old
+/// release are signed too.
+fn names_version(name: &str, version: &str) -> bool {
+    name.strip_prefix("ManyDesk-").and_then(|r| r.strip_prefix(version)).is_some_and(|r| r.starts_with('-'))
+}
+
 /// Downloads the package into `dir` and checks it against the release's SHA256SUMS;
 /// nothing is written when it does not match.
 pub async fn download(u: &Update, dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
@@ -198,19 +220,25 @@ pub async fn download(u: &Update, dir: &std::path::Path) -> Result<std::path::Pa
     }
     let name = url.rsplit('/').next().filter(|n| !n.is_empty() && !n.contains("..")).ok_or("bad name")?;
     let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || ".-_".contains(*c)).collect();
+    if !names_version(&name, &u.version) {
+        return Err(format!("{name} is not version {}", u.version));
+    }
     let path = dir.join(&name);
     let client = client(600)?;
-    let bytes = client.get(url).send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?;
-    // A release with SHA256SUMS must match it; a damaged or swapped download never opens.
-    if let Some(sums) = &u.sums {
-        let list = client.get(sums).send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
-        let want = sum_for(&list, &name).ok_or_else(|| format!("{name} is not in SHA256SUMS"))?;
-        if hex::encode(Sha256::digest(&bytes)) != want {
-            return Err(format!("{name}: checksum mismatch, not saved"));
-        }
+    let get = async |url: &str| client.get(url).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string());
+    // The list of hashes first: without it (and the signature, once there is a key) the
+    // package is not even fetched.
+    let sums = u.sums.as_deref().ok_or_else(|| format!("{}: no SHA256SUMS, not installed", u.version))?;
+    let list = get(sums).await?.text().await.map_err(|e| e.to_string())?;
+    let sig = if RELEASE_KEY.is_empty() { None } else { Some(get(&format!("{sums}.sig")).await?.text().await.map_err(|e| e.to_string())?) };
+    signed(RELEASE_KEY, &list, sig.as_deref())?;
+    let want = sum_for(&list, &name).ok_or_else(|| format!("{name} is not in SHA256SUMS"))?;
+    let bytes = get(url).await?.bytes().await.map_err(|e| e.to_string())?;
+    if hex::encode(Sha256::digest(&bytes)) != want {
+        return Err(format!("{name}: checksum mismatch, not saved"));
     }
     tokio::fs::write(&path, &bytes).await.map_err(|e| e.to_string())?;
-    eprintln!("[update] saved {} ({} bytes, checksum {})", path.display(), bytes.len(), if u.sums.is_some() { "ok" } else { "not published" });
+    eprintln!("[update] saved {} ({} bytes, checksum ok)", path.display(), bytes.len());
     Ok(path)
 }
 
@@ -528,6 +556,39 @@ mod tests {
         assert!(!below_min(&m, "0.32.0"));
         // a manifest without one (older releases) forces nothing
         assert!(!below_min(&serde_json::json!({ "version": "0.40.0" }), "0.1.0"));
+    }
+
+    #[test]
+    fn only_the_release_key_signs() {
+        use k256::elliptic_curve::Generate;
+        let k = k256::schnorr::SigningKey::generate_from_rng(&mut rand::rng());
+        let other = k256::schnorr::SigningKey::generate_from_rng(&mut rand::rng());
+        let public = hex::encode(k.verifying_key().to_bytes());
+        let sign = |k: &k256::schnorr::SigningKey, s: &str| hex::encode(k.sign_raw(&crate::relsign::digest(s.as_bytes()), &[7; 32]).unwrap().to_bytes());
+        let sums = "aa11  ManyDesk-0.40.0-win-x64.exe\n";
+        assert!(signed(&public, sums, Some(&(sign(&k, sums) + "\n"))).is_ok());
+        assert!(signed(&public, "bb22  ManyDesk-0.40.0-win-x64.exe\n", Some(&sign(&k, sums))).is_err());
+        assert!(signed(&public, sums, Some(&sign(&other, sums))).is_err());
+        assert!(signed(&public, sums, Some("zz")).is_err());
+        assert!(signed(&public, sums, None).is_err());
+        // no key in this build: the checksum alone counts
+        assert!(signed("", sums, None).is_ok());
+    }
+
+    #[test]
+    fn a_package_is_of_the_version_announced() {
+        assert!(names_version("ManyDesk-0.31.7-win-x64.exe", "0.31.7"));
+        assert!(!names_version("ManyDesk-0.20.0-win-x64.exe", "0.31.7"));
+        assert!(!names_version("ManyDesk-0.31.70-win-x64.exe", "0.31.7"));
+    }
+
+    #[test]
+    fn nothing_is_fetched_without_checksums() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _ = crate::mdp::tls::ring().install_default();
+        let u = Update { version: "9.0.0".into(), notes: String::new(), url: "https://github.com/x/ManyDesk-9.0.0-win-x64.exe".into(), sums: None, required: false };
+        let e = rt.block_on(download(&u, &std::env::temp_dir())).unwrap_err();
+        assert!(e.contains("no SHA256SUMS"), "{e}");
     }
 
     #[test]

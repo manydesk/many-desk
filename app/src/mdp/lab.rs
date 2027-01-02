@@ -85,7 +85,7 @@ async fn run(host: bool, dir: &Path) -> Value {
     let g = got.clone();
     let media = Arc::new(move |m: Media| {
         if let Media::File(d) = m {
-            g.fetch_add(d.len() as u64, Ordering::Relaxed);
+            g.fetch_add(d.data.len() as u64, Ordering::Relaxed);
         }
     });
     let fail = |e: &str, extra: Value| {
@@ -95,7 +95,7 @@ async fn run(host: bool, dir: &Path) -> Value {
         }
         v
     };
-    let (s, prep) = match Session::prepare(host, stun, turn, events, media).await {
+    let (s, prep) = match Session::prepare(host, crate::mdp::tls::Identity::new().expect("certificate"), stun, turn, events, media).await {
         Ok(x) => x,
         Err(e) => return fail(&e, json!({})),
     };

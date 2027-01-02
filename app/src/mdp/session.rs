@@ -54,12 +54,30 @@ pub enum Media {
     /// Annex-B H.264 access unit (viewer)
     Video { key: bool, ts: u32, data: Vec<u8> },
     /// binary file-transfer chunk
-    File(Vec<u8>),
+    File(Chunk),
     /// one Opus packet
     Audio(Vec<u8>),
     /// Annex-B H.264 access unit of the other side's camera (in order, gaps skipped)
     Camera { key: bool, data: Vec<u8> },
 }
+
+/// Received file bytes waiting to be written, and their share of FILE_ROOM: dropping it
+/// (written, or not wanted) lets the next ones in.
+pub struct Chunk {
+    pub data: Vec<u8>,
+    _room: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+#[cfg(test)]
+impl Chunk {
+    pub fn new(data: Vec<u8>) -> Self {
+        Chunk { data, _room: None }
+    }
+}
+
+/// File bytes (KiB) a session holds before they are on the disk: a disk slower than the
+/// network slows the sender down instead of filling the memory.
+const FILE_ROOM: u32 = 64 * 1024;
 
 pub type OnEvent = Arc<dyn Fn(Value) + Send + Sync>;
 pub type OnMedia = Arc<dyn Fn(Media) + Send + Sync>;
@@ -217,11 +235,13 @@ async fn pipe_until(me: &Session, tcp: tokio::net::TcpStream, mut tx: quinn::Sen
 
 async fn read_msgs(me: Arc<Session>, mut rx: quinn::RecvStream, ch: u8) {
     let mut head = [0u8; 5];
+    let room = Arc::new(tokio::sync::Semaphore::new(FILE_ROOM as usize));
     while rx.read_exact(&mut head).await.is_ok() {
         let len = u32::from_be_bytes(head[1..5].try_into().unwrap()) as usize;
         if len > 64 << 20 {
             break;
         }
+        let share = if ch == CH_FILE && head[0] != 0 { room.clone().acquire_many_owned((len as u32).div_ceil(1024).min(FILE_ROOM)).await.ok() } else { None };
         let mut data = vec![0u8; len];
         if rx.read_exact(&mut data).await.is_err() {
             break;
@@ -229,7 +249,7 @@ async fn read_msgs(me: Arc<Session>, mut rx: quinn::RecvStream, ch: u8) {
         match (ch, head[0]) {
             (CH_CTL, _) => me.emit(json!({ "e": "ctl", "text": String::from_utf8_lossy(&data) })),
             (_, 0) => me.emit(json!({ "e": "file", "text": String::from_utf8_lossy(&data) })),
-            _ => (me.media)(Media::File(data)),
+            _ => (me.media)(Media::File(Chunk { data, _room: share })),
         }
     }
 }
@@ -709,7 +729,9 @@ async fn establish(me: Arc<Session>, peer: Peer) -> Result<(), String> {
 
 impl Session {
     /// Binds the socket and gathers candidates. Returns (session, {cands, fp, token}).
-    pub async fn prepare(host: bool, stun: Vec<String>, turn: Option<turn::Server>, events: OnEvent, media: OnMedia) -> Result<(Arc<Session>, Value), String> {
+    /// `identity`: this side's certificate (a viewer made it with its request, which
+    /// commits to it: rv::commitment).
+    pub async fn prepare(host: bool, identity: tls::Identity, stun: Vec<String>, turn: Option<turn::Server>, events: OnEvent, media: OnMedia) -> Result<(Arc<Session>, Value), String> {
         let mut sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.map_err(err)?;
         let mut cands = net::gather(&sock, &stun).await;
         let mut relay: Option<turn::Relay> = None;
@@ -741,7 +763,6 @@ impl Session {
                 break;
             }
         }
-        let identity = tls::Identity::new()?;
         let token: [u8; 16] = rand::random();
         let out = json!({
             "cands": cands.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
